@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import qs.Common
@@ -76,6 +77,59 @@ PluginComponent {
     horizontalBarPill: knobPill
     verticalBarPill: knobPill
     pillIconColor: boardConnected ? Theme.widgetIconColor : Theme.withAlpha(Theme.widgetIconColor, 0.4)
+
+    // a knob seen from above, inside of its scale. this is in here since a running
+    // shell only finds files that were there already when it first loaded the plugin
+    component KnobIcon: Item {
+        id: icon
+
+        property real size: 18
+        property color color: "white"
+
+        implicitWidth: size
+        implicitHeight: size
+
+        // drawn in a 24x24 grid, around the middle of the knob
+        Item {
+            x: icon.size / 2
+            y: icon.size * 12.6 / 24
+            scale: icon.size / 24
+
+            Shape {
+                preferredRendererType: Shape.CurveRenderer
+
+                ShapePath {
+                    strokeWidth: 1.7
+                    strokeColor: icon.color
+                    fillColor: "transparent"
+                    capStyle: ShapePath.RoundCap
+
+                    PathAngleArc {
+                        radiusX: 10.6
+                        radiusY: 10.6
+                        startAngle: 120
+                        sweepAngle: 300
+                    }
+                }
+            }
+
+            // a disc with a notch for its pointer
+            Shape {
+                rotation: 40
+                transformOrigin: Item.TopLeft
+                preferredRendererType: Shape.CurveRenderer
+
+                ShapePath {
+                    strokeWidth: -1
+                    fillColor: icon.color
+
+                    PathSvg {
+                        path: "M 1.1 -6.913 A 7 7 0 1 1 -1.1 -6.913 L -1.1 -2 A 1.1 1.1 0 0 0 1.1 -2 Z"
+                    }
+                }
+            }
+        }
+    }
 
     Component {
         id: knobPill

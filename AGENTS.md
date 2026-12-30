@@ -150,6 +150,9 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - The window saves every change immediately and offers to undo it. Adding an app that's on another knob moves it, since two
   knobs for the same app would fight each other.
 - The widget only watches `board` until its popup opens.
+- After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. This
+  only applies to `DeejWidget.qml`: a running shell doesn't find added QML files, and probably keeps using the old version
+  of other changed ones. If reloading fails, the widget is disabled until `dms ipc call plugins enable deej`.
 - To try changes: `gui/deej-gui` uses the code next to it and connects to the running deej. For the widget, link
   `gui/dms-plugin` to `~/.config/DankMaterialShell/plugins/deej`, and remove that link afterwards.
 
