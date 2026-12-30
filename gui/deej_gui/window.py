@@ -195,7 +195,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.invert.set_active(config["invert_sliders"])
         self.noise.set_selected([level for level, _ in NOISE_LEVELS].index(config["noise_reduction"]))
 
-        ports = [("auto", "Find it automatically")] + [(port["path"], port["name"]) for port in board["ports"]]
+        ports = [("auto", "Automatic")] + [(port["path"], port["name"]) for port in board["ports"]]
         if config["com_port"] not in [path for path, _ in ports]:
             ports.append((config["com_port"], config["com_port"]))
         if ports != self.ports:
@@ -204,7 +204,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.port.set_selected([path for path, _ in ports].index(config["com_port"]))
         self.port.set_subtitle(GLib.markup_escape_text(board["port"] if board["connected"] else board["problem"]))
 
-        self.version.set_subtitle(GLib.markup_escape_text(board["version"]) or "Unknown")
+        self.version.set_subtitle(GLib.markup_escape_text(board["version"].removeprefix("Version ")) or "Unknown")
         self._updating = False
 
     def _on_invert(self, row, _property):

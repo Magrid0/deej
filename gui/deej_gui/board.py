@@ -20,6 +20,9 @@ HIGHLIGHT_SECONDS = 0.9
 # how much a raw value has to change to count as someone turning the knob
 TURN_THRESHOLD = 8
 
+# about one degree
+MIN_VISIBLE_CHANGE = 4
+
 
 def color(value, alpha=1.0):
     rgba = Gdk.RGBA()
@@ -89,9 +92,20 @@ class Board(Gtk.Widget):
                 if active and self.active:
                     self._highlight(index)
 
-        self.knobs = knobs
-        self.active = active
-        self.queue_draw()
+        # values from the board are never entirely still, so don't redraw for invisible differences
+        if active != self.active or self._looks_different(knobs):
+            self.knobs = knobs
+            self.active = active
+            self.queue_draw()
+
+    def _looks_different(self, knobs):
+        def look(knob):
+            return knob["label"], knob["color"], knob["volume"], knob["raw"] is None
+
+        return len(knobs) != len(self.knobs) or any(
+            look(new) != look(old) or abs((new["raw"] or 0) - (old["raw"] or 0)) >= MIN_VISIBLE_CHANGE
+            for new, old in zip(knobs, self.knobs)
+        )
 
     def select(self, index):
         if index != self.selected and 0 <= index < len(self.knobs):
