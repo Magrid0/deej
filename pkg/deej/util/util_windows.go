@@ -25,6 +25,10 @@ func getCurrentWindowNames() ([][]string, error) {
 	return [][]string{processNames}, err
 }
 
+func getRecentWindowNames() ([][][]string, error) {
+	return nil, nil
+}
+
 func getCurrentWindowProcessNames() ([]string, error) {
 
 	// apply an internal cooldown on this function to avoid calling windows API functions too frequently.

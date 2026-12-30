@@ -4,9 +4,9 @@
 Runs a real deej binary against a private PipeWire instance (without access to
 actual audio devices), a fake board on a pseudoterminal, and a fake niri. It
 doesn't touch the user's audio, board, config or running deej, and takes about
-70 seconds.
+45 seconds. Both parts of it run at the same time, each with its own PipeWire.
 
-Usage: e2e-test.py [--keep] <deej binary> [deej arguments...]
+Usage: e2e-test.py [--keep] [--volumes | --clients] <deej binary> [deej arguments...]
 
 Requires pipewire, wireplumber, pipewire-pulse, pactl and pacat. Pausing an app is
 only tested if mpv is installed.
@@ -29,9 +29,14 @@ import tty
 
 args = sys.argv[1:]
 keep = "--keep" in args
-args = [a for a in args if a != "--keep"]
+parts = [part for part in ("--volumes", "--clients") if part in args]
+args = [a for a in args if a not in ("--keep", "--volumes", "--clients")]
 if not args:
     sys.exit(__doc__)
+
+if len(parts) != 1:
+    running = [subprocess.Popen([sys.executable, __file__, part] + sys.argv[1:]) for part in ("--volumes", "--clients")]
+    sys.exit(max([part.wait() for part in running]))
 
 DEEJ = [os.path.abspath(args[0])] + args[1:]
 
@@ -234,6 +239,10 @@ class Board:
         time.sleep(0.5)
 
 
+# further windows, with a focus_timestamp
+older_windows = []
+
+
 def run_niri(focused_window):
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(f"{RUNTIME}/niri.wayland-1.1.sock")
@@ -248,7 +257,7 @@ def run_niri(focused_window):
                 {"id": 1, "is_focused": False, "active_window_id": 4},
                 {"id": 2, "is_focused": True, "active_window_id": 5},
             ],
-            "Windows": [{"id": 4, "app_id": "firefox", "pid": None, "title": ""}, {"id": 5, **focused_window}],
+            "Windows": [{"id": 4, "app_id": "firefox", "pid": None, "title": ""}, {"id": 5, **focused_window}, *older_windows],
         }[request]
         connection.sendall((json.dumps({"Ok": {request: reply}}) + "\n").encode())
         connection.close()
@@ -278,7 +287,8 @@ def probe_port(path):
     os.close(fd)
 
 
-def main():
+def start_servers():
+    """Returns the board, the config, the focused window and the audio server."""
     board = Board()
     config = f"""\
 slider_mapping:
@@ -298,6 +308,11 @@ noise_reduction: low
     start("wireplumber", log="wireplumber")
     pulse = start("pipewire-pulse", log="pulse")
     time.sleep(1.5)
+    return board, config, window, pulse
+
+
+def test_volumes():
+    board, config, window, pulse = start_servers()
 
     earlier = play("tauon")
     time.sleep(0.5)
@@ -378,6 +393,53 @@ noise_reduction: low
         lambda: (app("MyGame-Win64-Shipping.exe"), app("other.exe"), app("spotify")),
         ([0.56], [1.0], [0.3]),
     )
+    board.send("512|205|0|512|307")
+    board.send("512|205|717|512|307")
+
+    board.send("307|205|717")
+    check("board with fewer sliders than the config", lambda: sink("A"), 0.3)
+    board.send("512|205|717|512|307")
+
+    for process in (firefox, spotify, tauon, game, proton, wine, pulse):
+        process.terminate()
+        process.wait()
+    time.sleep(1)
+    pulse = start("pipewire-pulse", log="pulse")
+    time.sleep(1.5)
+    if sink("A") is None:
+        add_sink("A")
+    time.sleep(0.5)
+    board.send("819|205|717|512|307")
+    check("audio server restart", lambda: sink("A"), 0.8)
+
+    # let the volume of the sink above settle, since "master" is about to be a different one
+    time.sleep(2.2)
+    add_sink("B")
+    pactl("set-default-sink", "B")
+    time.sleep(0.5)
+    board.send("614|205|717|512|307")
+    check("master follows the default output", lambda: (sink("A"), sink("B")), (0.8, 0.6))
+
+    deej.terminate()
+    check("clean exit", deej.poll, 0)
+
+
+def test_clients():
+    board, config, window, _ = start_servers()
+    write_config(config)
+    deej = start(*DEEJ, log="deej", cwd=DEEJ_DIR)
+    add_sink("A")
+    board.line = "512|205|0|512|307"
+    firefox, spotify, tauon, game = (play(name) for name in ("firefox", "spotify", "tauon", "mygame"))
+    proton = play("MyGame-Win64-Shipping.exe", "wine64-preloader", {"SteamAppId": "42"})
+    play("other.exe", "wine64-preloader")
+    time.sleep(2)
+
+    # both games to 70%
+    board.send("512|205|717|512|307")
+    board.send("512|205|0|512|307")
+    board.send("512|205|717|512|307")
+    window.update(app_id="steam_app_42", title="My Game™ – DX12")
     board.send("512|205|0|512|307")
     board.send("512|205|717|512|307")
 
@@ -472,6 +534,25 @@ noise_reduction: low
     board.send("512|205|819|512|307")
     check("deej.current leaves apps with their own slider alone", lambda: app("firefox"), [0.2])
     check("client still sees the focused app", lambda: ([a["name"] for a in client.latest["apps"]["focused"]], client.target("deej.current")), (["firefox"], []))
+    older_windows[:] = [
+        {"id": 10, "app_id": "steam_app_42", "pid": None, "title": "", "focus_timestamp": {"secs": 50, "nanos": 1}},
+        {"id": 11, "app_id": "mygame", "pid": None, "title": "", "focus_timestamp": {"secs": 50, "nanos": 2}},
+        {"id": 12, "app_id": "terminal", "pid": None, "title": "other.exe", "focus_timestamp": {"secs": 60, "nanos": 0}},
+    ]
+    check("deej.current stays with the app from before", lambda: client.target("deej.current"), [("mygame", 0.7)])
+    board.send("512|205|409|512|307")
+    check("deej.current still controls that app", lambda: (app("mygame"), app("firefox")), ([0.34], [0.2]))
+    window.update(app_id="terminal", title="~")
+    board.send("512|205|614|512|307")
+    check("deej.current controls it from a silent window", lambda: (app("mygame"), app("other.exe")), ([0.57], [1.0]))
+    game.kill()
+    game.wait()
+    check("deej.current goes on to the window before that", lambda: client.target("deej.current"), [("MyGame-Win64-Shipping", 0.7)])
+    recent = lambda: [a["name"] for a in client.latest["apps"]["recent"]]
+    check("client sees recent apps", lambda: ("mygame" in recent(), "firefox" in recent()), (True, False))
+    older_windows.clear()
+    window.update(app_id="firefox")
+    board.send("512|205|819|512|307")
     time.sleep(2.2)
     streams = json.loads(pactl("-f", "json", "list", "sink-inputs"))
     index = next(s["index"] for s in streams if s["properties"].get("application.name") == "firefox")
@@ -498,36 +579,17 @@ noise_reduction: low
     board.send("512|205|819|512|307")
     check("reassigned slider leaves the brightness alone", brightness, 40)
 
-    board.send("307|205|717")
-    check("board with fewer sliders than the config", lambda: sink("A"), 0.3)
-    board.send("512|205|717|512|307")
-
-    for process in (firefox, spotify, tauon, game, proton, wine, pulse):
-        process.terminate()
-        process.wait()
-    time.sleep(1)
-    pulse = start("pipewire-pulse", log="pulse")
-    time.sleep(1.5)
-    if sink("A") is None:
-        add_sink("A")
-    time.sleep(0.5)
-    board.send("819|205|717|512|307")
-    check("audio server restart", lambda: sink("A"), 0.8)
-
-    # let the volume of the sink above settle, since "master" is about to be a different one
-    time.sleep(2.2)
-    add_sink("B")
-    pactl("set-default-sink", "B")
-    time.sleep(0.5)
-    board.send("614|205|717|512|307")
-    check("master follows the default output", lambda: (sink("A"), sink("B")), (0.8, 0.6))
-
     deej.terminate()
-    check("clean exit", deej.poll, 0)
+    deej.wait()
+    start(*DEEJ, log="deej", cwd=DEEJ_DIR)
+    time.sleep(1)
+    client = Client("apps")
+    time.sleep(0.5)
+    check("recent apps survive a restart", lambda: "mygame" in recent(), True)
 
 
 try:
-    main()
+    test_volumes() if parts == ["--volumes"] else test_clients()
 finally:
     for process in reversed(processes):
         if process.poll() is None:

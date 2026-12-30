@@ -283,6 +283,7 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 			processName,
 			appNameString,
 			aliases)
+		newSession.isNotification = propString(info.Properties, "media.role") == "event"
 
 		// add it to our slice
 		*sessions = append(*sessions, newSession)

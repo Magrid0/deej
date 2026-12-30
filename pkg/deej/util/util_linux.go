@@ -20,6 +20,15 @@ type niriWindow struct {
 	AppID string `json:"app_id"`
 	PID   *int   `json:"pid"`
 	Title string `json:"title"`
+
+	// missing in older versions of niri, and if it was never focused
+	FocusTimestamp *niriTimestamp `json:"focus_timestamp"`
+}
+
+// niriTimestamp is how long the system had been running
+type niriTimestamp struct {
+	Seconds     uint64 `json:"secs"`
+	Nanoseconds uint32 `json:"nanos"`
 }
 
 type niriWorkspace struct {
@@ -56,6 +65,50 @@ func getCurrentWindowNames() ([][]string, error) {
 		processNames,
 		uniqueNonEmpty([]string{window.Title}),
 	}, nil
+}
+
+// getRecentWindowNames asks niri when each window was focused, so there's no need
+// to keep track of that. Titles are left out: they can say anything, and it's much
+// more likely that one of many windows mentions another app than that the focused
+// one does.
+func getRecentWindowNames() ([][][]string, error) {
+	var windows []niriWindow
+	if err := niriRequest("Windows", &windows); err != nil {
+		return nil, err
+	}
+
+	names := [][][]string{}
+	for _, window := range sortByFocus(windows) {
+		processNames := []string{}
+		if window.PID != nil {
+			processNames = ProcessNames(*window.PID)
+		}
+
+		names = append(names, [][]string{uniqueNonEmpty([]string{window.AppID}), processNames})
+	}
+
+	return names, nil
+}
+
+// sortByFocus returns all windows that have been focused, latest first
+func sortByFocus(windows []niriWindow) []niriWindow {
+	focused := []niriWindow{}
+	for _, window := range windows {
+		if window.FocusTimestamp != nil {
+			focused = append(focused, window)
+		}
+	}
+
+	sort.SliceStable(focused, func(i, j int) bool {
+		a, b := focused[i].FocusTimestamp, focused[j].FocusTimestamp
+		if a.Seconds != b.Seconds {
+			return a.Seconds > b.Seconds
+		}
+
+		return a.Nanoseconds > b.Nanoseconds
+	})
+
+	return focused
 }
 
 // SteamWindowNames returns the app_id that Proton gives to the windows of a

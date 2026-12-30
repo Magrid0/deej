@@ -18,7 +18,8 @@ webkit2gtk-4.0, which aren't all installed here.
 go vet -tags headless ./... && go test -tags headless -race ./...
 GOOS=windows go vet ./pkg/deej ./pkg/deej/cmd     # the shared code must keep compiling for Windows
 
-# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~70 s
+# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~50 s. its two parts run
+# at the same time, --volumes or --clients runs just one
 CGO_ENABLED=0 go build -buildvcs=false -tags headless -ldflags "-X main.buildType=local" -o deej-dev ./pkg/deej/cmd
 pkg/deej/scripts/linux/e2e-test.py ./deej-dev     # --keep keeps the logs, further arguments go to deej
 ```
@@ -48,6 +49,7 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 | `config_save.go` | Changes settings in the config file while keeping everything else in it |
 | `brightness.go` | `deej.brightness`, through `ddcutil` |
 | `control.go` | Socket for the UIs: live state, changing settings |
+| `recent_apps.go` | Remembers which apps have played something, for the window |
 | `levels_linux.go` | Measures how loud apps are, for the UIs |
 | `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
 | `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
@@ -108,6 +110,9 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   need this, since it calls windows like their `.exe`.
 - `deej.current` leaves apps alone that have their own slider, since the two would fight each other. `focused` in the control
   socket's `apps` still includes them.
+- If that leaves nothing in the focused window, `deej.current` goes through the other windows, latest first, so a game can still be
+  turned down after switching to a chat. niri knows when each window was focused (`focus_timestamp`), so deej doesn't have to keep
+  track. Titles don't count for these windows. Older versions of niri don't have this, and just control the focused window.
 - Popups (bars, launchers) take niri's focus without being windows, so `FocusedWindow` is empty while deej's own widget is
   open. The active window of the focused workspace is used then.
 - Special targets that can be anywhere (`movesGradually`: `deej.current` and `deej.brightness`) change from their actual value
@@ -148,7 +153,7 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to UI | `board` | `connected`, `port`, `problem`, available `ports`, deej's `version` |
 | to UI | `config` | `sliders` (targets, name, color, alignment), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
-| to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
+| to UI | `apps` | `apps` that are playing, `recent` ones that aren't any more (latest first), `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
 | to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to -6 dB |
 
 ```sh
@@ -162,6 +167,7 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
   (`wine64-preloader`, `electron`).
 
+- Recent apps are kept in `~/.local/state/deej/recent.json`. Notification sounds don't count.
 - Levels are the average (RMS) of each app over 64 ms, 30 times per second, on a scale from -60 to -6 dB. That's after its volume:
   the maintainer wants meters to go higher when the volume does. `master` shows the loudest app, after the output's volume.
 - Measuring happens on a separate connection that's only open while someone watches `levels`. Microphones are left out, since

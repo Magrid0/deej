@@ -28,6 +28,8 @@ type paSession struct {
 	sinkInputIndex    uint32
 	sinkInputChannels byte
 
+	isNotification bool
+
 	// set when the sink input no longer exists, e.g. after the default output
 	// changes. the session map refreshes and retries the adjustment when this
 	// is observed.
@@ -154,6 +156,10 @@ func (s *paSession) IsStale() bool {
 
 func (s *paSession) Aliases() []string {
 	return s.aliases
+}
+
+func (s *paSession) IsNotification() bool {
+	return s.isNotification
 }
 
 func (s *paSession) LevelSource() (levelSource, bool) {

@@ -73,6 +73,13 @@ func GetCurrentWindowNames() ([][]string, error) {
 	return getCurrentWindowNames()
 }
 
+// GetRecentWindowNames returns the names of all windows that have been focused,
+// latest first. They're grouped like those of GetCurrentWindowNames. It's only
+// supported under niri, and returns nothing on Windows.
+func GetRecentWindowNames() ([][][]string, error) {
+	return getRecentWindowNames()
+}
+
 // OpenExternal spawns a detached window with the provided command and argument
 func OpenExternal(logger *zap.SugaredLogger, cmd string, arg string) error {
 

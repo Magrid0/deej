@@ -124,6 +124,9 @@ type appsMessage struct {
 	// everything that's playing at the moment
 	Apps []appInfo `json:"apps"`
 
+	// what has played something before, latest first
+	Recent []recentApp `json:"recent"`
+
 	// what each target from the config refers to at the moment
 	Targets map[string][]appInfo `json:"targets"`
 
@@ -603,6 +606,7 @@ func (m *sessionMap) describe() (appsMessage, map[int]map[levelSource]float32) {
 		}
 	}
 	message.Apps = describeSessions(allSessions)
+	message.Recent = m.recentApps.except(message.Apps)
 
 	message.Focused = describeSessions(m.focusedSessions())
 

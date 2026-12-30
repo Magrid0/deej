@@ -145,3 +145,40 @@ func TestProcessNamesReadsCurrentProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestGetRecentWindowNamesFromNiri(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NIRI_SOCKET", dir+"/niri.sock")
+
+	listener, err := net.Listen("unix", dir+"/niri.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		bufio.NewReader(conn).ReadString('\n')
+		conn.Write([]byte(`{"Ok":{"Windows":[` +
+			`{"id":1,"app_id":"old","title":"spotify","focus_timestamp":{"secs":5,"nanos":9}},` +
+			`{"id":2,"app_id":"never","focus_timestamp":null},` +
+			`{"id":3,"app_id":"newest","focus_timestamp":{"secs":7,"nanos":2}},` +
+			`{"id":4,"app_id":"unknown"},` +
+			`{"id":5,"app_id":"newer","focus_timestamp":{"secs":7,"nanos":1}}]}}` + "\n"))
+	}()
+
+	windows, err := GetRecentWindowNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := [][][]string{{{"newest"}, {}}, {{"newer"}, {}}, {{"old"}, {}}}
+	if !reflect.DeepEqual(windows, want) {
+		t.Errorf("got %q, want %q", windows, want)
+	}
+}

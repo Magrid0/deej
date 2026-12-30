@@ -5,7 +5,7 @@ from gi.repository import Gio
 # target: (name, short name for the label on the board, description, icon)
 SPECIAL_TARGETS = {
     "master": ("Everything", "Master", "The volume of your current output", "audio-speakers-symbolic"),
-    "deej.current": ("Focused window", "Current", "Whichever app you're using", "focus-windows-symbolic"),
+    "deej.current": ("Focused window", "Current", "The app you're using, or the one before if it's silent", "focus-windows-symbolic"),
     "deej.unmapped": ("All other apps", "Others", "Apps that no knob controls", "view-more-symbolic"),
     "deej.brightness": ("Monitor brightness", "Brightness", "Your screen instead of a volume", "display-brightness-symbolic"),
     "mic": ("Microphone", "Mic", "Your current input", "audio-input-microphone-symbolic"),

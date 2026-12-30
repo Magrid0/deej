@@ -44,6 +44,8 @@ type sessionMap struct {
 
 	brightness *brightnessControl
 
+	recentApps *recentApps
+
 	refreshRequests  chan struct{}
 	describeRequests chan struct{}
 	stop             chan struct{}
@@ -122,6 +124,7 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 		sliderPositions:  make(map[int]float32),
 		targetVolumes:    make(map[string]float32),
 		brightness:       newBrightnessControl(logger),
+		recentApps:       &recentApps{logger: logger},
 		refreshRequests:  make(chan struct{}, 1),
 		describeRequests: make(chan struct{}, 1),
 		stop:             make(chan struct{}),
@@ -134,6 +137,8 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 }
 
 func (m *sessionMap) initialize() error {
+	m.recentApps = loadRecentApps(m.logger, getStateDirectory())
+
 	if err := m.getAndAddSessions(); err != nil {
 		m.logger.Warnw("Failed to get all sessions during session map initialization", "error", err)
 		return fmt.Errorf("get all sessions during init: %w", err)
@@ -260,9 +265,36 @@ func (m *sessionMap) getAndAddSessions() error {
 		}
 	}
 
+	if m.recentApps.update(m.playingApps()) {
+		go m.recentApps.save()
+	}
+
 	m.logger.Debugw("Got all audio sessions successfully", "sessionMap", m)
 
 	return nil
+}
+
+// playingApps returns every app that has a session for something else than a notification
+func (m *sessionMap) playingApps() []recentApp {
+	apps := []recentApp{}
+
+	for _, sessions := range m.m {
+		for _, session := range sessions {
+			describer, ok := session.(sessionDescriber)
+			if !ok {
+				continue
+			}
+
+			if notifier, ok := session.(notificationAwareSession); ok && notifier.IsNotification() {
+				continue
+			}
+
+			name, target := describer.Describe()
+			apps = append(apps, recentApp{Name: name, Target: target})
+		}
+	}
+
+	return apps
 }
 
 // performance: explain why force == true at every such use to avoid unintended forced refresh spams
@@ -643,20 +675,49 @@ func (m *sessionMap) sessionsForTarget(target string) []Session {
 
 	// get current active window
 	case specialTargetCurrentWindow:
-		sessions := []Session{}
-		for _, session := range m.focusedSessions() {
-
-			// apps that have their own slider are left to that
-			if !m.sessionMapped(session) {
-				sessions = append(sessions, session)
-			}
+		if sessions := m.withoutOwnSlider(m.focusedSessions()); len(sessions) > 0 {
+			return sessions
 		}
 
-		return sessions
+		// there's nothing to control in this window, so stay with the one from before
+		return m.recentlyFocusedSessions()
 
 	// get currently unmapped sessions
 	case specialTargetAllUnmapped:
 		return m.unmappedSessions
+	}
+
+	return nil
+}
+
+// withoutOwnSlider leaves out apps that have their own slider
+func (m *sessionMap) withoutOwnSlider(sessions []Session) []Session {
+	unmapped := []Session{}
+	for _, session := range sessions {
+		if !m.sessionMapped(session) {
+			unmapped = append(unmapped, session)
+		}
+	}
+
+	return unmapped
+}
+
+// recentlyFocusedSessions returns the sessions of the last active window that has
+// any, apart from apps with their own slider
+func (m *sessionMap) recentlyFocusedSessions() []Session {
+	if len(m.unmappedSessions) == 0 {
+		return nil
+	}
+
+	windows, err := util.GetRecentWindowNames()
+	if err != nil {
+		return nil // see focusedSessions
+	}
+
+	for _, nameGroups := range windows {
+		if sessions := m.withoutOwnSlider(m.firstMatch(nameGroups)); len(sessions) > 0 {
+			return sessions
+		}
 	}
 
 	return nil
@@ -672,6 +733,11 @@ func (m *sessionMap) focusedSessions() []Session {
 		return nil
 	}
 
+	return m.firstMatch(nameGroups)
+}
+
+// firstMatch returns the sessions for the first group of names that has any
+func (m *sessionMap) firstMatch(nameGroups [][]string) []Session {
 	for _, names := range nameGroups {
 		if sessions := m.get(names...); len(sessions) > 0 {
 			return sessions

@@ -44,6 +44,12 @@ type sessionDescriber interface {
 	Describe() (name string, target string)
 }
 
+// notificationAwareSession is implemented by sessions that can tell whether
+// they're just playing a short sound to get someone's attention
+type notificationAwareSession interface {
+	IsNotification() bool
+}
+
 // levelSource is something whose current sound level can be measured
 type levelSource struct {
 	index    uint32

@@ -169,3 +169,7 @@ class Client(GObject.Object):
 
     def playing_apps(self):
         return self.latest.get("apps", {}).get("apps", [])
+
+    def recent_apps(self):
+        """Apps that aren't playing anymore, latest first."""
+        return self.latest.get("apps", {}).get("recent", [])

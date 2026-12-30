@@ -24,6 +24,9 @@ NOISE_LEVELS = [
 ]
 
 
+# more than this only show up when searching
+SHOWN_RECENT_APPS = 8
+
 # how long to wait for further changes before saving
 SAVE_DELAY = 600
 
@@ -91,11 +94,12 @@ class AddDialog(Adw.Dialog):
         header = Adw.HeaderBar(title_widget=self.search)
 
         self.playing = RowGroup(title="Playing now")
+        self.recent = RowGroup(title="Played recently")
         self.special = RowGroup(title="Other things to control")
         self.other = RowGroup(title="By name")
 
         page = Adw.PreferencesPage()
-        for group in (self.playing, self.other, self.special):
+        for group in (self.playing, self.recent, self.other, self.special):
             page.add(group)
 
         view = Adw.ToolbarView(content=page)
@@ -119,16 +123,23 @@ class AddDialog(Adw.Dialog):
             for app in self.client.playing_apps()
             if matches(app["name"], app["target"])
         ]
+        recent = [
+            (app["target"], app["name"], "")
+            for app in self.client.recent_apps()
+            if matches(app["name"], app["target"])
+        ]
+        if not query:
+            recent = recent[:SHOWN_RECENT_APPS]
         special = [
             (target, name, description)
             for target, (name, label, description, _icon) in SPECIAL_TARGETS.items()
             if matches(name, label, target)
         ]
         other = []
-        if query and not any(normalize(query) == normalize(target) for target, _, _ in playing + special):
+        if query and not any(normalize(query) == normalize(target) for target, _, _ in playing + recent + special):
             other = [(query, query, "Works once an app with this name plays something")]
 
-        return playing, special, other
+        return playing, recent, special, other
 
     def update(self):
         candidates = self._candidates()
@@ -136,12 +147,13 @@ class AddDialog(Adw.Dialog):
             return
         self._shown = candidates
 
-        playing, special, other = ([self._row(*candidate) for candidate in group] for group in candidates)
+        playing, recent, special, other = ([self._row(*candidate) for candidate in group] for group in candidates)
 
         if not playing and not self.search.get_text():
             playing = [Adw.ActionRow(title="Nothing is playing", subtitle="Play something in an app for it to show up here")]
 
-        for group, rows in ((self.playing, playing), (self.special, special), (self.other, other)):
+        groups = ((self.playing, playing), (self.recent, recent), (self.special, special), (self.other, other))
+        for group, rows in groups:
             group.set_rows(rows)
             group.set_visible(bool(rows))
 
@@ -165,11 +177,13 @@ class AddDialog(Adw.Dialog):
         self.close()
 
     def _pick_first(self):
-        playing, special, other = self._candidates()
-        for target, _, _ in playing + other + special:
+        playing, recent, special, other = self._candidates()
+        for target, _, _ in playing + recent + other + special:
+
+            # someone who types the name of an app that's here already doesn't want the next best thing
             if self.client.slider_of(target) != self.slider:
                 self._pick(target)
-                return
+            return
 
 
 class SettingsDialog(Adw.PreferencesDialog):
@@ -503,11 +517,7 @@ class Window(Adw.ApplicationWindow):
                 return "No monitor can be controlled, or ddcutil isn't installed"
             if target.lower() != "deej.current":
                 return "Nothing is playing"
-            for app in self.client.latest.get("apps", {}).get("focused", []):
-                slider = self.client.slider_of(app["target"])
-                if slider is not None:
-                    return f"{app['name']} has its own knob: {slider_label(self.client.slider(slider), slider)}"
-            return "The focused window isn't playing anything"
+            return "No window is playing anything that doesn't have its own knob"
         if not apps:
             return "Not available" if target.lower() in SPECIAL_TARGETS else "Not playing anything"
         return f"At {percentage(apps[0]['volume'])}"

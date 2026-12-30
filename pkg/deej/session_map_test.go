@@ -140,6 +140,7 @@ func TestHandleSliderMoveEventRetriesStaleSession(t *testing.T) {
 	config.SliderMapping.set(1, []string{"firefox"})
 
 	m := &sessionMap{
+		recentApps:         &recentApps{},
 		deej:               &Deej{config: config},
 		logger:             zap.NewNop().Sugar(),
 		m:                  map[string][]Session{"firefox": {oldSession}},
