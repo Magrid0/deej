@@ -20,7 +20,7 @@ const (
 )
 
 // NewLogger provides a logger instance for the whole program
-func NewLogger(buildType string) (*zap.SugaredLogger, error) {
+func NewLogger(buildType string, verbose bool) (*zap.SugaredLogger, error) {
 	var loggerConfig zap.Config
 
 	// release: info and above, log to file only (no UI)
@@ -35,11 +35,21 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 		loggerConfig.Encoding = "console"
 
 		// development: debug and above, log to stderr only, colorful
-	} else {
+	} else if buildType == buildTypeNone || buildType == buildTypeDev {
 		loggerConfig = zap.NewDevelopmentConfig()
 
 		// make it colorful
 		loggerConfig.EncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
+
+		// anything else (such as distro packages, usually running as a service): info and above, or debug if verbose.
+		// log to stderr only, and without colors or stack traces, which are just noise in the system journal
+	} else {
+		loggerConfig = zap.NewDevelopmentConfig()
+		loggerConfig.DisableStacktrace = true
+
+		if !verbose {
+			loggerConfig.Level = zap.NewAtomicLevelAt(zap.InfoLevel)
+		}
 	}
 
 	// all build types: make it readable

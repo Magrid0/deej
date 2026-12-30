@@ -27,7 +27,7 @@ func EnsureDirExists(path string) error {
 // try using it to prevent further errors.
 func FileExists(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return false
 	}
 	return !info.IsDir()
@@ -63,12 +63,13 @@ func NormalizeName(value string) string {
 	return builder.String()
 }
 
-// GetCurrentWindowProcessNames returns plausible process names (including
-// extension, if applicable) for the current foreground window. On Windows this
-// includes child processes belonging to the window; on Linux under niri it
-// returns the focused app's executable, app_id, and window title.
-func GetCurrentWindowProcessNames() ([]string, error) {
-	return getCurrentWindowProcessNames()
+// GetCurrentWindowNames returns names that the app behind the current foreground
+// window could go by. Process names include their extension, if applicable. On
+// Windows this includes child processes belonging to the window; on Linux it's
+// the focused app's executable and app_id under niri. Titles are far less
+// reliable, and only provided on Linux.
+func GetCurrentWindowNames() (processNames []string, titles []string, err error) {
+	return getCurrentWindowNames()
 }
 
 // OpenExternal spawns a detached window with the provided command and argument

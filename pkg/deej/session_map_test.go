@@ -1,7 +1,6 @@
 package deej
 
 import (
-	"sync"
 	"testing"
 	"time"
 
@@ -55,15 +54,12 @@ func TestSessionMapFindsSessionByNormalizedAlias(t *testing.T) {
 		aliases:     []string{"WatchDogs2"},
 	}
 
-	m := &sessionMap{
-		m:    map[string][]Session{},
-		lock: &sync.Mutex{},
-	}
+	m := newTestSessionMap(&fakeSessionFinder{}, nil)
 
 	m.add(session)
 
-	matches, ok := m.get("Watch_Dogs 2")
-	if !ok {
+	matches := m.get("Watch_Dogs 2")
+	if len(matches) == 0 {
 		t.Fatal("expected to find session by normalized title")
 	}
 
@@ -71,8 +67,8 @@ func TestSessionMapFindsSessionByNormalizedAlias(t *testing.T) {
 		t.Fatalf("unexpected alias matches: %#v", matches)
 	}
 
-	exactMatches, ok := m.get("wine64-preloader")
-	if !ok || len(exactMatches) != 1 || exactMatches[0] != session {
+	exactMatches := m.get("wine64-preloader")
+	if len(exactMatches) != 1 || exactMatches[0] != session {
 		t.Fatalf("unexpected exact matches: %#v", exactMatches)
 	}
 }
@@ -83,15 +79,12 @@ func TestSessionMapFindsTauonByProcessAlias(t *testing.T) {
 		aliases:     []string{"tauon", "tauonmb"},
 	}
 
-	m := &sessionMap{
-		m:    map[string][]Session{},
-		lock: &sync.Mutex{},
-	}
+	m := newTestSessionMap(&fakeSessionFinder{}, nil)
 
 	m.add(session)
 
-	matches, ok := m.get("tauonmb")
-	if !ok {
+	matches := m.get("tauonmb")
+	if len(matches) == 0 {
 		t.Fatal("expected to find Tauon by its process name")
 	}
 
@@ -114,7 +107,6 @@ func TestHandleSliderMoveEventAdjustsEveryTargetOnOneSlider(t *testing.T) {
 			"firefox": {firefox},
 			"discord": {discord},
 		},
-		lock:               &sync.Mutex{},
 		sessionFinder:      &fakeSessionFinder{},
 		lastSessionRefresh: time.Now(),
 	}
@@ -148,7 +140,7 @@ func TestHandleSliderMoveEventRetriesStaleSession(t *testing.T) {
 		deej:               &Deej{config: config},
 		logger:             zap.NewNop().Sugar(),
 		m:                  map[string][]Session{"firefox": {oldSession}},
-		lock:               &sync.Mutex{},
+		pendingVolumes:     map[string]*pendingVolume{},
 		sessionFinder:      &fakeSessionFinder{sessions: []Session{newSession}},
 		lastSessionRefresh: time.Now(),
 	}
@@ -165,5 +157,98 @@ func TestHandleSliderMoveEventRetriesStaleSession(t *testing.T) {
 
 	if newSession.volume != 0.5 {
 		t.Fatalf("replacement session volume = %v, want 0.5", newSession.volume)
+	}
+}
+
+func newTestSessionMap(finder SessionFinder, mapping map[int][]string) *sessionMap {
+	config := &CanonicalConfig{SliderMapping: newSliderMap()}
+	for slider, targets := range mapping {
+		config.SliderMapping.set(slider, targets)
+	}
+
+	m, err := newSessionMap(&Deej{config: config}, zap.NewNop().Sugar(), finder)
+	if err != nil {
+		panic(err)
+	}
+
+	return m
+}
+
+func TestVolumeIsAppliedOnceAppStartsPlaying(t *testing.T) {
+	spotify := &fakeSession{baseSession: baseSession{name: "Spotify"}, volume: 1}
+	tauon := &fakeSession{baseSession: baseSession{name: "tauon"}, volume: 1}
+
+	finder := &fakeSessionFinder{sessions: []Session{spotify}}
+	m := newTestSessionMap(finder, map[int][]string{4: {"Spotify", "Tauon"}})
+	m.refreshSessions(true)
+
+	m.handleSliderMoveEvent(SliderMoveEvent{SliderID: 4, PercentValue: 0.3})
+
+	if spotify.volume != 0.3 {
+		t.Fatalf("spotify volume = %v, want 0.3", spotify.volume)
+	}
+
+	finder.sessions = []Session{spotify, tauon}
+	m.refreshSessions(true)
+
+	if tauon.volume != 0.3 {
+		t.Fatalf("tauon volume = %v, want 0.3 as soon as it appears", tauon.volume)
+	}
+
+	// new sessions may get their volume overwritten while they're being set up
+	tauon.volume = 1
+	m.applyPendingVolumes()
+
+	if tauon.volume != 0.3 {
+		t.Fatalf("tauon volume = %v, want it restored to 0.3", tauon.volume)
+	}
+
+	// but once that's over, don't fight with other volume controls
+	m.pendingVolumes["tauon"].settledAt = time.Now().Add(-time.Second)
+	m.applyPendingVolumes()
+	tauon.volume = 0.8
+	m.refreshSessions(true)
+
+	if tauon.volume != 0.8 {
+		t.Fatalf("tauon volume = %v, want it left alone at 0.8", tauon.volume)
+	}
+}
+
+func TestUnmappedTargetLeavesMappedSessionsWithSharedAliasAlone(t *testing.T) {
+	mapped := &fakeSession{baseSession: baseSession{name: "game"}, aliases: []string{"wine64-preloader"}}
+	unmapped := &fakeSession{baseSession: baseSession{name: "wine64-preloader"}}
+
+	m := newTestSessionMap(&fakeSessionFinder{sessions: []Session{mapped, unmapped}},
+		map[int][]string{0: {"game"}, 1: {"deej.unmapped"}})
+	m.refreshSessions(true)
+
+	m.handleSliderMoveEvent(SliderMoveEvent{SliderID: 1, PercentValue: 0.5})
+
+	if mapped.setCalls != 0 || unmapped.volume != 0.5 {
+		t.Fatalf("mapped was adjusted %d time(s), want 0; unmapped volume = %v, want 0.5", mapped.setCalls, unmapped.volume)
+	}
+}
+
+func TestSpecialTargetsIgnoreCase(t *testing.T) {
+	session := &fakeSession{baseSession: baseSession{name: "game"}}
+
+	// this used to panic
+	m := newTestSessionMap(&fakeSessionFinder{sessions: []Session{session}}, map[int][]string{0: {"Deej.Unmapped"}})
+	m.refreshSessions(true)
+	m.handleSliderMoveEvent(SliderMoveEvent{SliderID: 0, PercentValue: 0.5})
+
+	if session.volume != 0.5 {
+		t.Fatalf("volume = %v, want 0.5", session.volume)
+	}
+}
+
+func TestSessionIsFoundByItsOwnNameWithDifferentPunctuation(t *testing.T) {
+	session := &fakeSession{baseSession: baseSession{name: "Path of Exile"}}
+
+	m := newTestSessionMap(&fakeSessionFinder{}, nil)
+	m.add(session)
+
+	if matches := m.get("path-of-exile"); len(matches) != 1 {
+		t.Fatalf("got %d matches, want 1", len(matches))
 	}
 }

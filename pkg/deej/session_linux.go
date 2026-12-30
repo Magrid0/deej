@@ -1,9 +1,8 @@
 package deej
 
 import (
-	"errors"
 	"fmt"
-	"sync/atomic"
+	"math"
 
 	"go.uber.org/zap"
 
@@ -12,8 +11,6 @@ import (
 
 // normal PulseAudio volume (100%)
 const maxVolume = 0x10000
-
-var errNoSuchProcess = errors.New("No such process")
 
 type paSession struct {
 	baseSession
@@ -29,7 +26,7 @@ type paSession struct {
 	// set when the sink input no longer exists, e.g. after the default output
 	// changes. the session map refreshes and retries the adjustment when this
 	// is observed.
-	stale atomic.Bool
+	stale bool
 }
 
 type masterSession struct {
@@ -40,6 +37,10 @@ type masterSession struct {
 	streamIndex    uint32
 	streamChannels byte
 	isOutput       bool
+
+	// set when the default device's volume can't be read, so that the 0 returned
+	// in its place isn't mistaken for the actual volume
+	stale bool
 }
 
 func newPASession(
@@ -109,12 +110,12 @@ func (s *paSession) GetVolume() float32 {
 	reply := proto.GetSinkInputInfoReply{}
 
 	if err := s.client.Request(&request, &reply); err != nil {
-		s.stale.Store(true)
+		s.stale = true
 		s.logger.Debugw("Failed to get session volume, marking session stale", "error", err)
 		return 0
 	}
 
-	s.stale.Store(false)
+	s.stale = false
 
 	level := parseChannelVolumes(reply.ChannelVolumes)
 
@@ -129,19 +130,19 @@ func (s *paSession) SetVolume(v float32) error {
 	}
 
 	if err := s.client.Request(&request, nil); err != nil {
-		s.stale.Store(true)
+		s.stale = true
 		s.logger.Debugw("Failed to set session volume, marking session stale", "error", err)
 		return fmt.Errorf("adjust session volume: %w", err)
 	}
 
-	s.stale.Store(false)
+	s.stale = false
 	s.logger.Debugw("Adjusting session volume", "to", fmt.Sprintf("%.2f", v))
 
 	return nil
 }
 
 func (s *paSession) IsStale() bool {
-	return s.stale.Load()
+	return s.stale
 }
 
 func (s *paSession) Aliases() []string {
@@ -157,45 +158,23 @@ func (s *paSession) String() string {
 }
 
 func (s *masterSession) GetVolume() float32 {
-	var level float32
+	volumes, err := s.refreshDefault()
+	s.stale = err != nil
 
-	// master follows the current default device, which can change when the
-	// user plugs in headphones or switches outputs
-	s.refreshDefault()
-
-	if s.isOutput {
-		request := proto.GetSinkInfo{
-			SinkIndex: s.streamIndex,
-		}
-		reply := proto.GetSinkInfoReply{}
-
-		if err := s.client.Request(&request, &reply); err != nil {
-			s.logger.Warnw("Failed to get session volume", "error", err)
-			return 0
-		}
-
-		level = parseChannelVolumes(reply.ChannelVolumes)
-	} else {
-		request := proto.GetSourceInfo{
-			SourceIndex: s.streamIndex,
-		}
-		reply := proto.GetSourceInfoReply{}
-
-		if err := s.client.Request(&request, &reply); err != nil {
-			s.logger.Warnw("Failed to get session volume", "error", err)
-			return 0
-		}
-
-		level = parseChannelVolumes(reply.ChannelVolumes)
+	if err != nil {
+		s.logger.Debugw("Failed to get session volume", "error", err)
+		return 0
 	}
 
-	return level
+	return parseChannelVolumes(volumes)
 }
 
 func (s *masterSession) SetVolume(v float32) error {
 	var request proto.RequestArgs
 
-	s.refreshDefault()
+	if _, err := s.refreshDefault(); err != nil {
+		return fmt.Errorf("get default device: %w", err)
+	}
 
 	volumes := createChannelVolumes(s.streamChannels, v)
 
@@ -212,10 +191,6 @@ func (s *masterSession) SetVolume(v float32) error {
 	}
 
 	if err := s.client.Request(request, nil); err != nil {
-		s.logger.Warnw("Failed to set session volume",
-			"error", err,
-			"volume", v)
-
 		return fmt.Errorf("adjust session volume: %w", err)
 	}
 
@@ -224,49 +199,42 @@ func (s *masterSession) SetVolume(v float32) error {
 	return nil
 }
 
-func (s *masterSession) refreshDefault() {
+// refreshDefault makes this session refer to the current default device, which
+// can change when the user plugs in headphones or switches outputs. It returns
+// the device's current volume.
+func (s *masterSession) refreshDefault() (proto.ChannelVolumes, error) {
+	var index uint32
+	var channels byte
+	var volumes proto.ChannelVolumes
+
 	if s.isOutput {
-		request := proto.GetSinkInfo{
-			SinkIndex: proto.Undefined,
-		}
 		reply := proto.GetSinkInfoReply{}
-
-		if err := s.client.Request(&request, &reply); err != nil {
-			s.logger.Warnw("Failed to get default sink info", "error", err)
-			return
+		if err := s.client.Request(&proto.GetSinkInfo{SinkIndex: proto.Undefined}, &reply); err != nil {
+			return nil, fmt.Errorf("get default sink info: %w", err)
 		}
 
-		if s.streamIndex != reply.SinkIndex {
-			s.logger.Debugw("Default sink changed",
-				"oldIndex", s.streamIndex,
-				"newIndex", reply.SinkIndex,
-				"channels", reply.Channels)
+		index, channels, volumes = reply.SinkIndex, reply.Channels, reply.ChannelVolumes
+	} else {
+		reply := proto.GetSourceInfoReply{}
+		if err := s.client.Request(&proto.GetSourceInfo{SourceIndex: proto.Undefined}, &reply); err != nil {
+			return nil, fmt.Errorf("get default source info: %w", err)
 		}
 
-		s.streamIndex = reply.SinkIndex
-		s.streamChannels = reply.Channels
-		return
+		index, channels, volumes = reply.SourceIndex, reply.Channels, reply.ChannelVolumes
 	}
 
-	request := proto.GetSourceInfo{
-		SourceIndex: proto.Undefined,
-	}
-	reply := proto.GetSourceInfoReply{}
-
-	if err := s.client.Request(&request, &reply); err != nil {
-		s.logger.Warnw("Failed to get default source info", "error", err)
-		return
+	if s.streamIndex != index {
+		s.logger.Debugw("Default device changed", "oldIndex", s.streamIndex, "newIndex", index)
 	}
 
-	if s.streamIndex != reply.SourceIndex {
-		s.logger.Debugw("Default source changed",
-			"oldIndex", s.streamIndex,
-			"newIndex", reply.SourceIndex,
-			"channels", reply.Channels)
-	}
+	s.streamIndex = index
+	s.streamChannels = channels
 
-	s.streamIndex = reply.SourceIndex
-	s.streamChannels = reply.Channels
+	return volumes, nil
+}
+
+func (s *masterSession) IsStale() bool {
+	return s.stale
 }
 
 func (s *masterSession) Release() {
@@ -277,26 +245,23 @@ func (s *masterSession) String() string {
 	return fmt.Sprintf(sessionStringFormat, s.humanReadableDesc, s.GetVolume())
 }
 
-func createChannelVolumes(channels byte, volume float32) []uint32 {
-	volumes := make([]uint32, channels)
+func createChannelVolumes(channels byte, volume float32) proto.ChannelVolumes {
+	volumes := make(proto.ChannelVolumes, channels)
+
+	// never amplify beyond 100%, no matter what we're asked to do
+	level := math.Max(0, math.Min(1, float64(volume)))
 
 	for i := range volumes {
-		volumes[i] = uint32(volume * maxVolume)
+		volumes[i] = proto.Volume(math.Round(level * maxVolume))
 	}
 
 	return volumes
 }
 
-func parseChannelVolumes(volumes []uint32) float32 {
+func parseChannelVolumes(volumes proto.ChannelVolumes) float32 {
 	if len(volumes) == 0 {
 		return 0
 	}
 
-	var level uint32
-
-	for _, volume := range volumes {
-		level += volume
-	}
-
-	return float32(level) / float32(len(volumes)) / float32(maxVolume)
+	return float32(volumes.Avg()) / maxVolume
 }

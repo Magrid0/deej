@@ -1,6 +1,6 @@
 # Maintainer: Magrid0
 pkgname=deej-git
-pkgver=0.9.10.r34.g2f07ff4
+pkgver=0.9.10.r35.gbe2e3c3
 pkgrel=1
 pkgdesc="Open-source hardware volume mixer (Linux fork with auto serial detection and niri support)"
 arch=('x86_64' 'aarch64')
@@ -37,6 +37,12 @@ build() {
         -ldflags "-s -w -X main.gitCommit=$(git rev-parse --short HEAD) -X main.versionTag=$(git describe --tags --always) -X main.buildType=arch" \
         -o deej \
         ./pkg/deej/cmd
+}
+
+check() {
+    cd "$srcdir/$pkgname"
+
+    go test -tags headless ./...
 }
 
 package() {

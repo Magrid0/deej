@@ -1,8 +1,7 @@
 [Unit]
 Description=deej hardware volume mixer
 Documentation=https://github.com/Magrid0/deej
-After=graphical-session.target pipewire.service wireplumber.service
-PartOf=graphical-session.target
+After=pipewire-pulse.socket pipewire-pulse.service wireplumber.service
 StartLimitIntervalSec=0
 
 [Service]

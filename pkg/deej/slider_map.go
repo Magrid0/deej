@@ -2,7 +2,6 @@ package deej
 
 import (
 	"fmt"
-	"strconv"
 	"sync"
 
 	"github.com/thoas/go-funk"
@@ -25,7 +24,10 @@ func sliderMapFromConfigs(userMapping map[string][]string, internalMapping map[s
 
 	// copy targets from user config, ignoring empty values
 	for sliderIdxString, targets := range userMapping {
-		sliderIdx, _ := strconv.Atoi(sliderIdxString)
+		sliderIdx, ok := parseSliderIndex(sliderIdxString)
+		if !ok {
+			continue
+		}
 
 		resultMap.set(sliderIdx, funk.FilterString(targets, func(s string) bool {
 			return s != ""
@@ -34,7 +36,10 @@ func sliderMapFromConfigs(userMapping map[string][]string, internalMapping map[s
 
 	// add targets from internal configs, ignoring duplicate or empty values
 	for sliderIdxString, targets := range internalMapping {
-		sliderIdx, _ := strconv.Atoi(sliderIdxString)
+		sliderIdx, ok := parseSliderIndex(sliderIdxString)
+		if !ok {
+			continue
+		}
 
 		existingTargets, ok := resultMap.get(sliderIdx)
 		if !ok {
@@ -62,9 +67,7 @@ func (m *sliderMap) iterate(f func(int, []string)) {
 }
 
 // length returns the number of sliders implied by the mapping, i.e. the
-// highest slider index plus one. It is used to reject corrupted serial lines
-// that are missing a value, which would otherwise shift every subsequent
-// slider onto the wrong target.
+// highest slider index plus one.
 func (m *sliderMap) length() int {
 	m.lock.Lock()
 	defer m.lock.Unlock()

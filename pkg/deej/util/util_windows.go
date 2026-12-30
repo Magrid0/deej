@@ -19,6 +19,12 @@ var (
 	lastGetCurrentWindowCall   = time.Now()
 )
 
+func getCurrentWindowNames() ([]string, []string, error) {
+	processNames, err := getCurrentWindowProcessNames()
+
+	return processNames, nil, err
+}
+
 func getCurrentWindowProcessNames() ([]string, error) {
 
 	// apply an internal cooldown on this function to avoid calling windows API functions too frequently.

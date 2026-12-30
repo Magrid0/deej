@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -27,64 +28,58 @@ type niriReply struct {
 	Err *string `json:"Err"`
 }
 
-// getCurrentWindowProcessNames queries niri's IPC for the focused window and
-// returns every plausible process name for it: the process executable, the
-// executable's basename, the window's app_id, and the window title. This covers
-// native Wayland apps as well as XWayland apps (where niri may report
-// xwayland-satellite as the PID, so the title is often the only link to the
-// game's audio stream).
-func getCurrentWindowProcessNames() ([]string, error) {
+// getCurrentWindowNames queries niri's IPC for the focused window. The process
+// names are the process's comm, its executable's basename, and the window's
+// app_id. For XWayland apps niri may report xwayland-satellite as the PID, so
+// the title can be the only link to a game's audio stream.
+func getCurrentWindowNames() ([]string, []string, error) {
 	window, err := getNiriFocusedWindow()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if window == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	names := []string{}
 
-	if window.PID != nil && *window.PID > 0 {
-		pid := *window.PID
-
-		if data, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
-			names = append(names, strings.TrimSpace(string(data)))
-		}
-
-		if executable, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
-			names = append(names, filepath.Base(executable))
-		}
+	if window.PID != nil {
+		names = append(names, ProcessNames(*window.PID)...)
 	}
 
-	if window.AppID != "" {
-		names = append(names, window.AppID)
+	names = append(names, window.AppID)
+
+	return uniqueNonEmpty(names), uniqueNonEmpty([]string{window.Title}), nil
+}
+
+// ProcessNames returns the names a running process goes by: its comm (which is
+// cut off after 15 characters) and the basename of its executable
+func ProcessNames(pid int) []string {
+	if pid <= 0 {
+		return nil
 	}
 
-	if window.Title != "" {
-		names = append(names, window.Title)
+	names := []string{}
 
-		normalizedTitle := NormalizeName(window.Title)
-		if normalizedTitle != "" {
-			names = append(names, normalizedTitle)
-		}
+	if data, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+		names = append(names, string(data))
 	}
 
-	return uniqueNonEmpty(names), nil
+	if executable, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+
+		// this happens to running apps when they're updated
+		executable = strings.TrimSuffix(executable, " (deleted)")
+		names = append(names, filepath.Base(executable))
+	}
+
+	return uniqueNonEmpty(names)
 }
 
 func getNiriFocusedWindow() (*niriFocusedWindow, error) {
-	socketPath := os.Getenv("NIRI_SOCKET")
-	if socketPath == "" {
-		socketPath = findNiriSocket()
-	}
-	if socketPath == "" {
-		return nil, fmt.Errorf("NIRI_SOCKET is not set and no niri socket was found")
-	}
-
-	conn, err := net.DialTimeout("unix", socketPath, niriRequestTimeout)
+	conn, err := connectToNiri()
 	if err != nil {
-		return nil, fmt.Errorf("connect to niri IPC: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
 
@@ -117,18 +112,63 @@ func getNiriFocusedWindow() (*niriFocusedWindow, error) {
 	return reply.Ok.FocusedWindow, nil
 }
 
-func findNiriSocket() string {
+// connectToNiri connects to the first niri socket that works. $NIRI_SOCKET can't
+// be fully relied on: as a service, deej may start before niri (so it's not set)
+// or outlive it (so it belongs to a previous session)
+func connectToNiri() (net.Conn, error) {
+	socketPaths := []string{}
+
+	if socketPath := os.Getenv("NIRI_SOCKET"); socketPath != "" {
+		socketPaths = append(socketPaths, socketPath)
+	}
+
+	socketPaths = append(socketPaths, findNiriSockets()...)
+
+	if len(socketPaths) == 0 {
+		return nil, fmt.Errorf("NIRI_SOCKET is not set and no niri socket was found")
+	}
+
+	var lastError error
+
+	for _, socketPath := range socketPaths {
+		conn, err := net.DialTimeout("unix", socketPath, niriRequestTimeout)
+		if err == nil {
+			return conn, nil
+		}
+
+		lastError = err
+	}
+
+	return nil, fmt.Errorf("connect to niri IPC: %w", lastError)
+}
+
+// findNiriSockets returns niri's sockets for this user, newest first. A crashed
+// niri can leave its socket behind
+func findNiriSockets() []string {
 	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
 	if runtimeDir == "" {
-		return ""
+		return nil
 	}
 
-	matches, err := filepath.Glob(filepath.Join(runtimeDir, "niri.wayland-*.sock"))
-	if err != nil || len(matches) == 0 {
-		return ""
+	matches, err := filepath.Glob(filepath.Join(runtimeDir, "niri.*.sock"))
+	if err != nil {
+		return nil
 	}
 
-	return matches[0]
+	modTime := func(path string) time.Time {
+		info, err := os.Stat(path)
+		if err != nil {
+			return time.Time{}
+		}
+
+		return info.ModTime()
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		return modTime(matches[i]).After(modTime(matches[j]))
+	})
+
+	return matches
 }
 
 func uniqueNonEmpty(values []string) []string {

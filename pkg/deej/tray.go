@@ -52,7 +52,7 @@ func (d *Deej) initializeTray(onDone func()) {
 
 					editor := "notepad.exe"
 					if util.Linux() {
-						editor = "gedit"
+						editor = "xdg-open"
 					}
 
 					if err := util.OpenExternal(logger, editor, userConfigFilepath); err != nil {
@@ -65,7 +65,7 @@ func (d *Deej) initializeTray(onDone func()) {
 
 					// performance: the reason that forcing a refresh here is okay is that users can't spam the
 					// right-click -> select-this-option sequence at a rate that's meaningful to performance
-					d.sessions.refreshSessions(true)
+					d.sessions.requestRefresh()
 				}
 			}
 		}()

@@ -1,17 +1,19 @@
 package deej
 
 import (
+	"errors"
 	"fmt"
-	"io/ioutil"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/jfreymuth/pulse/proto"
 	"go.uber.org/zap"
+
+	"github.com/omriharel/deej/pkg/deej/util"
 )
+
+// the name PulseAudio and PipeWire give to the sink they create when there's no actual one
+const nullSinkName = "auto_null"
 
 type paSessionFinder struct {
 	logger        *zap.SugaredLogger
@@ -19,31 +21,20 @@ type paSessionFinder struct {
 
 	client *proto.Client
 	conn   net.Conn
+
+	changes chan struct{}
 }
 
 func newSessionFinder(logger *zap.SugaredLogger) (SessionFinder, error) {
-	client, conn, err := proto.Connect("")
-	if err != nil {
-		logger.Warnw("Failed to establish PulseAudio connection", "error", err)
-		return nil, fmt.Errorf("establish PulseAudio connection: %w", err)
-	}
-
-	request := proto.SetClientName{
-		Props: proto.PropList{
-			"application.name": proto.PropListString("deej"),
-		},
-	}
-	reply := proto.SetClientNameReply{}
-
-	if err := client.Request(&request, &reply); err != nil {
-		return nil, err
-	}
-
 	sf := &paSessionFinder{
 		logger:        logger.Named("session_finder"),
 		sessionLogger: logger.Named("sessions"),
-		client:        client,
-		conn:          conn,
+		changes:       make(chan struct{}, 1),
+	}
+
+	if err := sf.connect(); err != nil {
+		sf.logger.Warnw("Failed to establish PulseAudio connection", "error", err)
+		return nil, err
 	}
 
 	sf.logger.Debug("Created PA session finder instance")
@@ -51,15 +42,108 @@ func newSessionFinder(logger *zap.SugaredLogger) (SessionFinder, error) {
 	return sf, nil
 }
 
+func (sf *paSessionFinder) connect() error {
+	client, conn, err := proto.Connect("")
+	if err != nil {
+		return fmt.Errorf("establish PulseAudio connection: %w", err)
+	}
+
+	// this runs on the client's read loop, so it must never block or make a request
+	client.Callback = func(message interface{}) {
+		switch message := message.(type) {
+		case *proto.SubscribeEvent:
+			if !isSessionChange(message.Event) {
+				return
+			}
+		case *proto.ConnectionClosed:
+		default:
+			return
+		}
+
+		select {
+		case sf.changes <- struct{}{}:
+		default:
+		}
+	}
+
+	setName := proto.SetClientName{
+		Props: proto.PropList{
+			"application.name": proto.PropListString("deej"),
+		},
+	}
+	if err := client.Request(&setName, &proto.SetClientNameReply{}); err != nil {
+		conn.Close()
+		return fmt.Errorf("set PulseAudio client name: %w", err)
+	}
+
+	subscribe := proto.Subscribe{
+		Mask: proto.SubscriptionMaskSink |
+			proto.SubscriptionMaskSource |
+			proto.SubscriptionMaskSinkInput |
+			proto.SubscriptionMaskServer,
+	}
+	if err := client.Request(&subscribe, nil); err != nil {
+		conn.Close()
+		return fmt.Errorf("subscribe to PulseAudio events: %w", err)
+	}
+
+	sf.client = client
+	sf.conn = conn
+
+	return nil
+}
+
+// isSessionChange tells whether an event could mean that there are different
+// sessions now. Most events are just about something's volume (including the
+// ones we change).
+func isSessionChange(event proto.SubscriptionEventType) bool {
+	if event.GetType() == proto.EventChange {
+
+		// the server changes when there's a new default sink or source
+		return event.GetFacility() == proto.EventServer
+	}
+
+	return true
+}
+
+// ensureConnected reconnects if the audio server has gone away, for example
+// because it was restarted
+func (sf *paSessionFinder) ensureConnected() error {
+	err := sf.client.Request(&proto.GetServerInfo{}, &proto.GetServerInfoReply{})
+	if err == nil {
+		return nil
+	}
+
+	sf.logger.Debugw("Lost PulseAudio connection, reconnecting", "error", err)
+	sf.conn.Close()
+
+	if err := sf.connect(); err != nil {
+		return err
+	}
+
+	sf.logger.Info("Reconnected to PulseAudio")
+
+	return nil
+}
+
+// SessionChanges receives a value whenever sessions may have been added or removed
+func (sf *paSessionFinder) SessionChanges() <-chan struct{} {
+	return sf.changes
+}
+
 func (sf *paSessionFinder) GetAllSessions() ([]Session, error) {
 	sessions := []Session{}
+
+	if err := sf.ensureConnected(); err != nil {
+		return nil, err
+	}
 
 	// get the master sink session
 	masterSink, err := sf.getMasterSinkSession()
 	if err == nil {
 		sessions = append(sessions, masterSink)
 	} else {
-		sf.logger.Warnw("Failed to get master audio sink session", "error", err)
+		sf.logger.Debugw("No master audio sink session", "error", err)
 	}
 
 	// get the master source session
@@ -67,12 +151,11 @@ func (sf *paSessionFinder) GetAllSessions() ([]Session, error) {
 	if err == nil {
 		sessions = append(sessions, masterSource)
 	} else {
-		sf.logger.Warnw("Failed to get master audio source session", "error", err)
+		sf.logger.Debugw("No master audio source session", "error", err)
 	}
 
 	// enumerate sink inputs and add sessions along the way
 	if err := sf.enumerateAndAddSessions(&sessions); err != nil {
-		sf.logger.Warnw("Failed to enumerate audio sessions", "error", err)
 		return nil, fmt.Errorf("enumerate audio sessions: %w", err)
 	}
 
@@ -97,8 +180,12 @@ func (sf *paSessionFinder) getMasterSinkSession() (Session, error) {
 	reply := proto.GetSinkInfoReply{}
 
 	if err := sf.client.Request(&request, &reply); err != nil {
-		sf.logger.Warnw("Failed to get master sink info", "error", err)
 		return nil, fmt.Errorf("get master sink info: %w", err)
+	}
+
+	// this is a stand-in for when there's no output device (yet), such as while logging in
+	if reply.SinkName == nullSinkName {
+		return nil, errors.New("there are no output devices")
 	}
 
 	// create the master sink session
@@ -114,7 +201,6 @@ func (sf *paSessionFinder) getMasterSourceSession() (Session, error) {
 	reply := proto.GetSourceInfoReply{}
 
 	if err := sf.client.Request(&request, &reply); err != nil {
-		sf.logger.Warnw("Failed to get master source info", "error", err)
 		return nil, fmt.Errorf("get master source info: %w", err)
 	}
 
@@ -157,7 +243,7 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 				appNameString = clientAppName
 			}
 
-			pidAliases = processAliasesForPID(clientPID)
+			pidAliases = util.ProcessNames(clientPID)
 		}
 
 		processName, aliases := sinkInputSessionNames(
@@ -178,7 +264,8 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 		// create the deej session object. Keep the application name and PID
 		// aliases: Wine/Proton games often expose "wine64-preloader" as the
 		// binary while the useful name is the window/application name, and
-		// clients like Tauon expose "tauon" to PipeWire but run as "tauonmb".
+		// clients like Tauon expose "tauon" to PipeWire but run as "tauonmb" (which is
+		// also what niri calls them).
 		newSession := newPASession(
 			sf.sessionLogger,
 			sf.client,
@@ -200,7 +287,7 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 // owning client carries application.name, application.process.binary, and the
 // process ID.
 func (sf *paSessionFinder) getClientIdentity(clientIndex uint32) (appName string, binaryName string, pid int) {
-	if clientIndex == 0 {
+	if clientIndex == proto.Undefined {
 		return "", "", 0
 	}
 
@@ -255,30 +342,4 @@ func sinkInputSessionNames(binaryName string, appName string, mediaName string, 
 	aliases = append(aliases, extraAliases...)
 
 	return processName, aliases
-}
-
-// processAliasesForPID returns the process's comm and executable basename.
-// These let a config target match the name the user sees in tools like ps or
-// niri even when the audio client advertises a shorter application name
-// (for example, Tauon runs as "tauonmb" but identifies itself as "tauon").
-func processAliasesForPID(pid int) []string {
-	if pid <= 0 {
-		return nil
-	}
-
-	aliases := []string{}
-
-	if data, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
-		if name := strings.TrimSpace(string(data)); name != "" {
-			aliases = append(aliases, name)
-		}
-	}
-
-	if executable, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
-		if name := filepath.Base(executable); name != "" {
-			aliases = append(aliases, name)
-		}
-	}
-
-	return aliases
 }

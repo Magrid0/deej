@@ -6,11 +6,12 @@ import (
 	"io/ioutil"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestGetCurrentWindowProcessNamesFromNiri(t *testing.T) {
+func TestGetCurrentWindowNamesFromNiri(t *testing.T) {
 	dir, err := ioutil.TempDir("", "deej-niri-test-")
 	if err != nil {
 		t.Fatal(err)
@@ -55,9 +56,9 @@ func TestGetCurrentWindowProcessNamesFromNiri(t *testing.T) {
 		}
 	}()
 
-	names, err := GetCurrentWindowProcessNames()
+	names, titles, err := GetCurrentWindowNames()
 	if err != nil {
-		t.Fatalf("GetCurrentWindowProcessNames: %v", err)
+		t.Fatalf("GetCurrentWindowNames: %v", err)
 	}
 
 	select {
@@ -70,19 +71,56 @@ func TestGetCurrentWindowProcessNamesFromNiri(t *testing.T) {
 	}
 
 	foundAppID := false
-	foundNormalizedTitle := false
 	for _, name := range names {
 		if name == "test-app" {
 			foundAppID = true
-		}
-		if name == "watchdogs2" {
-			foundNormalizedTitle = true
 		}
 	}
 	if !foundAppID {
 		t.Errorf("expected app_id in process names, got %v", names)
 	}
-	if !foundNormalizedTitle {
-		t.Errorf("expected normalized title in process names, got %v", names)
+	if len(titles) != 1 || titles[0] != "Watch_Dogs 2" {
+		t.Errorf("titles = %v, want just the window title", titles)
+	}
+}
+
+func TestConnectToNiriSkipsDeadSockets(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("NIRI_SOCKET", filepath.Join(dir, "niri.wayland-1.100.sock"))
+
+	if _, err := connectToNiri(); err == nil {
+		t.Fatal("expected an error without any socket")
+	}
+
+	// a leftover that nothing listens on anymore
+	if err := ioutil.WriteFile(filepath.Join(dir, "niri.wayland-1.200.sock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("unix", filepath.Join(dir, "niri.wayland-1.300.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	conn, err := connectToNiri()
+	if err != nil {
+		t.Fatalf("expected to reach the working socket: %v", err)
+	}
+	conn.Close()
+}
+
+func TestProcessNamesReadsCurrentProcess(t *testing.T) {
+	names := ProcessNames(os.Getpid())
+
+	if len(names) == 0 {
+		t.Fatal("expected at least one name for the current process")
+	}
+
+	for _, name := range names {
+		if name == "" || strings.TrimSpace(name) != name {
+			t.Fatalf("names = %#v, want no empty or untrimmed entries", names)
+		}
 	}
 }

@@ -22,9 +22,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now deej.service
 ```
 
-The service starts with the systemd user manager and is ordered after the
-graphical session and PipeWire. It also restarts automatically if the board or
-audio server is not available yet.
+The service starts and stops with the systemd user manager, independently of the
+graphical session. deej waits for the board, and reconnects to the audio server
+if that restarts. If there's no audio server at all on startup, systemd keeps
+restarting deej until there is.
 
 ## Configuration
 
@@ -50,6 +51,7 @@ The package installs:
 systemctl --user status deej.service
 systemctl --user restart deej.service
 journalctl --user -u deej.service -f
+/usr/bin/deej --verbose   # debug logs (stop the service first)
 pacman -Q deej-git
 pacman -Rns deej-git
 ```

@@ -142,9 +142,7 @@ func (d *Deej) run() {
 
 	// Start the serial supervisor. It discovers the board, and keeps retrying
 	// in the background if it isn't available yet.
-	if err := d.serial.Start(); err != nil {
-		d.logger.Warnw("Failed to start serial supervisor", "error", err)
-	}
+	d.serial.Start()
 
 	// wait until stopped (gracefully)
 	<-d.stopChannel

@@ -3,8 +3,11 @@ package deej
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -17,16 +20,14 @@ import (
 // CanonicalConfig provides application-wide access to configuration fields,
 // as well as loading/file watching logic for deej's configuration file
 type CanonicalConfig struct {
+
+	// guards the fields below, which get replaced by a config reload while other
+	// goroutines read them. use the accessor methods outside of this file
+	lock sync.RWMutex
+
 	SliderMapping *sliderMap
 
-	ConnectionInfo struct {
-		COMPort  string
-		BaudRate int
-
-		// optional USB identifiers used when COMPort is "auto"
-		USBVID string
-		USBPID string
-	}
+	ConnectionInfo connectionInfo
 
 	InvertSliders bool
 
@@ -34,12 +35,22 @@ type CanonicalConfig struct {
 
 	logger             *zap.SugaredLogger
 	notifier           Notifier
-	stopWatcherChannel chan bool
+	stopWatcherChannel chan struct{}
 
 	reloadConsumers []chan bool
 
 	userConfig     *viper.Viper
 	internalConfig *viper.Viper
+}
+
+// connectionInfo describes how to reach the arduino board
+type connectionInfo struct {
+	COMPort  string
+	BaudRate int
+
+	// optional USB identifiers used when COMPort is "auto"
+	USBVID string
+	USBPID string
 }
 
 const (
@@ -92,7 +103,7 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 		logger:             logger,
 		notifier:           notifier,
 		reloadConsumers:    []chan bool{},
-		stopWatcherChannel: make(chan bool),
+		stopWatcherChannel: make(chan struct{}),
 	}
 
 	// distinguish between the user-provided config (config.yaml) and the internal config (logs/preferences.yaml)
@@ -177,67 +188,138 @@ func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
 	return c
 }
 
-// WatchConfigFileChanges starts watching for configuration file changes
-// and attempts reloading the config when they happen
+// WatchConfigFileChanges watches the user config file and reloads it whenever
+// it changes. It blocks until StopWatchingConfigFile is called.
+//
+// This doesn't use viper's own watcher because that one permanently stops if
+// the file is removed, even if an editor puts it right back.
 func (cc *CanonicalConfig) WatchConfigFileChanges() {
 	cc.logger.Debugw("Starting to watch user config file for changes", "path", userConfigFilepath)
 
-	const (
-		minTimeBetweenReloadAttempts = time.Millisecond * 500
-		delayBetweenEventAndReload   = time.Millisecond * 50
-	)
+	// editors often touch a file several times per save. wait for them to be done with it
+	const quietTimeBeforeReload = 100 * time.Millisecond
 
-	lastAttemptedReload := time.Now()
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		cc.logger.Warnw("Failed to watch config file, changes will need a restart", "error", err)
+		return
+	}
+	defer watcher.Close()
 
-	// establish watch using viper as opposed to doing it ourselves, though our internal cooldown is still required
-	cc.userConfig.WatchConfig()
-	cc.userConfig.OnConfigChange(func(event fsnotify.Event) {
-
-		// when we get a write event...
-		if event.Op&fsnotify.Write == fsnotify.Write {
-
-			now := time.Now()
-
-			// ... check if it's not a duplicate (many editors will write to a file twice)
-			if lastAttemptedReload.Add(minTimeBetweenReloadAttempts).Before(now) {
-
-				// and attempt reload if appropriate
-				cc.logger.Debugw("Config file modified, attempting reload", "event", event)
-
-				// wait a bit to let the editor actually flush the new file contents to disk
-				<-time.After(delayBetweenEventAndReload)
-
-				if err := cc.Load(); err != nil {
-					cc.logger.Warnw("Failed to reload config file", "error", err)
-				} else {
-					cc.logger.Info("Reloaded config successfully")
-					cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
-
-					cc.onConfigReloaded()
-				}
-
-				// don't forget to update the time
-				lastAttemptedReload = now
-			}
+	// watch directories instead of the file itself, because many programs save by
+	// replacing the file with a new one. if the config is a symlink (as it often is
+	// with dotfile managers), the file it points to can change independently
+	watchedFiles := map[string]bool{}
+	watchConfigFile := func() {
+		paths := []string{userConfigFilepath}
+		if target, err := filepath.EvalSymlinks(userConfigFilepath); err == nil {
+			paths = append(paths, target)
 		}
-	})
 
-	// wait till they stop us
-	<-cc.stopWatcherChannel
-	cc.logger.Debug("Stopping user config file watcher")
-	cc.userConfig.OnConfigChange(nil)
+		watchedFiles = map[string]bool{}
+		for _, path := range paths {
+			absolutePath, err := filepath.Abs(path)
+			if err != nil {
+				continue
+			}
+
+			if err := watcher.Add(filepath.Dir(absolutePath)); err != nil {
+				cc.logger.Warnw("Failed to watch config directory", "path", filepath.Dir(absolutePath), "error", err)
+				continue
+			}
+
+			watchedFiles[absolutePath] = true
+		}
+	}
+	watchConfigFile()
+
+	var reload <-chan time.Time
+
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+
+			// replacing a file shows up as a create event
+			if event.Op&(fsnotify.Write|fsnotify.Create) != 0 && watchedFiles[filepath.Clean(event.Name)] {
+				reload = time.After(quietTimeBeforeReload)
+			}
+
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+
+			cc.logger.Warnw("Config file watcher error", "error", err)
+
+		case <-reload:
+			reload = nil
+
+			cc.logger.Debug("Config file modified, attempting reload")
+			watchConfigFile()
+
+			if err := cc.Load(); err != nil {
+				cc.logger.Warnw("Failed to reload config file", "error", err)
+				continue
+			}
+
+			cc.logger.Info("Reloaded config successfully")
+			cc.onConfigReloaded()
+
+			// last, since showing a notification can take a while
+			cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
+
+		case <-cc.stopWatcherChannel:
+			cc.logger.Debug("Stopping user config file watcher")
+			return
+		}
+	}
 }
 
-// StopWatchingConfigFile signals our filesystem watcher to stop
+// StopWatchingConfigFile signals our filesystem watcher to stop. It should only be called once
 func (cc *CanonicalConfig) StopWatchingConfigFile() {
-	cc.stopWatcherChannel <- true
+	close(cc.stopWatcherChannel)
+}
+
+func (cc *CanonicalConfig) connection() connectionInfo {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+
+	return cc.ConnectionInfo
+}
+
+func (cc *CanonicalConfig) sliderMapping() *sliderMap {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+
+	return cc.SliderMapping
+}
+
+func (cc *CanonicalConfig) sliderBehavior() (invertSliders bool, noiseReductionLevel string) {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+
+	return cc.InvertSliders, cc.NoiseReductionLevel
 }
 
 func (cc *CanonicalConfig) populateFromVipers() error {
+	cc.lock.Lock()
+	defer cc.lock.Unlock()
+
+	userMapping := cc.userConfig.GetStringMapStringSlice(configKeySliderMapping)
+	for sliderIdxString := range userMapping {
+		if _, ok := parseSliderIndex(sliderIdxString); !ok {
+			cc.logger.Warnw("Ignoring invalid slider number, these should be 0 or above",
+				"key", configKeySliderMapping,
+				"invalidValue", sliderIdxString)
+		}
+	}
 
 	// merge the slider mappings from the user and internal configs
 	cc.SliderMapping = sliderMapFromConfigs(
-		cc.userConfig.GetStringMapStringSlice(configKeySliderMapping),
+		userMapping,
 		cc.internalConfig.GetStringMapStringSlice(configKeySliderMapping),
 	)
 
@@ -262,6 +344,12 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	cc.logger.Debug("Populated config fields from vipers")
 
 	return nil
+}
+
+func parseSliderIndex(value string) (int, bool) {
+	sliderIdx, err := strconv.Atoi(value)
+
+	return sliderIdx, err == nil && sliderIdx >= 0
 }
 
 func (cc *CanonicalConfig) onConfigReloaded() {

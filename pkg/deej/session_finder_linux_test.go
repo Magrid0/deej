@@ -1,9 +1,6 @@
 package deej
 
-import (
-	"os"
-	"testing"
-)
+import "testing"
 
 func TestSinkInputSessionNamesPrefersBinaryName(t *testing.T) {
 	processName, aliases := sinkInputSessionNames("firefox", "Firefox", "Playback", "Firefox", nil)
@@ -38,20 +35,6 @@ func TestSinkInputSessionNamesIncludesPIDAliases(t *testing.T) {
 
 	if !containsString(aliases, "tauonmb") {
 		t.Fatalf("aliases = %#v, want to contain tauonmb", aliases)
-	}
-}
-
-func TestProcessAliasesForPIDReadsCurrentProcess(t *testing.T) {
-	aliases := processAliasesForPID(os.Getpid())
-
-	if len(aliases) == 0 {
-		t.Fatal("expected at least one alias for the current process")
-	}
-
-	for _, alias := range aliases {
-		if alias == "" {
-			t.Fatalf("aliases = %#v, want no empty entries", aliases)
-		}
 	}
 }
 

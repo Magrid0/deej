@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
         mode: [release, dev]
-        go: ["1.14"]
+        go: ["1.19"]
 
     steps:
       - name: Setup Go
@@ -28,6 +28,10 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v2
+
+      - name: Test (Linux)
+        if: runner.os == 'Linux'
+        run: go vet -tags headless ./... && go test -tags headless -race ./...
 
       - name: Build deej (Windows)
         if: runner.os == 'Windows'

@@ -23,3 +23,19 @@ func TestSliderMapFromConfigsKeepsMultipleTargets(t *testing.T) {
 		t.Fatalf("slider 1 targets = %#v, want [firefox discord]", targets)
 	}
 }
+
+func TestSliderMapFromConfigsSkipsInvalidSliderNumbers(t *testing.T) {
+	m := sliderMapFromConfigs(
+		map[string][]string{
+			"0":     {"master"},
+			"first": {"firefox"},
+			"-1":    {"discord"},
+		},
+		nil,
+	)
+
+	targets, _ := m.get(0)
+	if len(targets) != 1 || targets[0] != "master" || len(m.m) != 1 {
+		t.Fatalf("mapping = %#v, want only slider 0 -> master", m.m)
+	}
+}

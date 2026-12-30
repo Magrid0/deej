@@ -1,0 +1,206 @@
+# AGENTS.md
+
+deej is a hardware volume mixer: an Arduino with sliders sends their positions over USB serial, and this Go program
+applies them to app volumes. This is a fork of [omriharel/deej](https://github.com/omriharel/deej) that improves Linux
+support, mainly for a headless setup on Arch with PipeWire and the niri compositor. Work happens on the
+`linux-autodetect-current-window` branch; `master` follows upstream.
+
+**Keep this file up to date**: when a change affects anything described here, update it in the same change. Describe how
+things are now and why; what changed belongs in commit messages.
+
+## Commands
+
+Run from the repository root. Always use `-tags headless` on Linux: without it the tray icon needs GTK, AppIndicator and
+webkit2gtk-4.0, which aren't all installed here.
+
+```sh
+go vet -tags headless ./... && go test -tags headless -race ./...
+GOOS=windows go vet ./pkg/deej ./pkg/deej/cmd     # the shared code must keep compiling for Windows
+
+# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~20 s
+CGO_ENABLED=0 go build -buildvcs=false -tags headless -ldflags "-X main.buildType=local" -o deej-dev ./pkg/deej/cmd
+pkg/deej/scripts/linux/e2e-test.py ./deej-dev     # --keep keeps the logs, further arguments go to deej
+```
+
+Run the end-to-end test after touching serial, session or config code. Most past bugs were about timing or about how
+PipeWire behaves, which unit tests don't show.
+
+`GOOS=windows go build` fails with "unknown relocation type 7" on recent Go versions because of the bundled
+`rsrc_windows.syso`. That's not caused by the code; it links with `GOTOOLCHAIN=go1.21.13`.
+
+To try a build with the real board, stop the service first (the port can only be opened once):
+
+```sh
+systemctl --user stop deej.service
+(cd ~/.config/deej && DEEJ_NO_TRAY_ICON=1 /path/to/repo/deej-dev --verbose)
+systemctl --user start deej.service
+```
+
+## Code map
+
+Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
+
+| File | Purpose |
+| --- | --- |
+| `deej.go` | Creates, starts and stops everything |
+| `config.go`, `slider_map.go` | Config loading, file watching, slider to target mapping |
+| `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
+| `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
+| `serial_open_linux.go`, `serial_open_other.go` | Opens the port |
+| `session_map.go` | Finds the sessions for a target and applies volumes |
+| `session_finder_linux.go`, `session_linux.go` | PulseAudio protocol: listing sessions, change events, volumes |
+| `util/util_linux.go` | niri IPC for `deej.current`, process names |
+| `*_windows.go`, `tray.go` | Upstream's Windows and tray support. Not tested in this fork |
+
+## How it works, and why
+
+### Serial
+
+- Lines look like `512|1023|0|7|300\r\n`, sent about every 30 ms. Lines with malformed or >1023 values are dropped, since
+  those would otherwise turn into volumes of up to 977%. A different number of sliders is only believed after 3 lines
+  in a row, because corrupted lines can lose or gain a separator.
+- The port is opened with `TIOCEXCL`. Wine/Proton probes serial ports when games start, which changes the terminal
+  settings for everyone and made deej lose its connection about 8 times per game launch. The downside is that deej has to
+  be stopped to flash the board.
+- Slider values survive a reconnect, so losing the connection doesn't cause any volume changes by itself.
+- Opening the port resets the board (as with any Arduino Nano), so it takes ~0.6 s until the first line.
+
+### Sessions
+
+- After `initialize`, all session map state belongs to the goroutine in `sessionMap.run`, so there are no locks. Other
+  goroutines communicate with it through channels (`requestRefresh`, config reloads, slider events).
+- An app only has a session (sink input) while it has an audio stream. If a slider moves while there's none, its value is
+  kept in `pendingVolumes` and applied when the session appears. This is also what sets the volumes after logging in,
+  when deej starts before PipeWire has any devices.
+- PipeWire sets a new stream's initial volume shortly *after* announcing it, undoing what deej has just set. That's why
+  pending volumes get checked for another 2 seconds (`sessionSettleTime`). After that, deej leaves the volume alone until
+  the slider moves, so it doesn't fight with other volume controls.
+- PulseAudio events trigger refreshes, except those about volume changes: deej causes these itself. When the connection is
+  lost, refreshing reconnects, and gets retried every second. Refreshing on slider moves (every 45 s, or if a target isn't
+  found) is mostly there for Windows, which has no events.
+- `github.com/jfreymuth/pulse` must stay at v0.1.3 or newer. Requests never return after losing the connection in older
+  versions.
+- `master` and `mic` look up the current default device each time they're used. PipeWire's `auto_null` placeholder sink
+  doesn't count as one.
+
+### Names and targets
+
+- A session's name is its `application.process.binary`, or else `application.name`, `media.name` or `node.name`. It also
+  goes by its application name and, if properties are missing, the names of the process that owns the client. Example:
+  Tauon has no properties on its stream, but can be addressed as `tauon` or `tauonmb`.
+- Names are compared without case, spaces and punctuation: `Watch_Dogs 2` is `WatchDogs2`.
+- `deej.current` looks for sessions by the focused window's process names and `app_id`, and only if there are none by its
+  title. For XWayland apps the PID can be that of `xwayland-satellite`, so a title is sometimes all there is.
+- `deej.current` ignores `Initial` slider events (startup, config reload), as these don't come from someone moving a slider.
+- `$NIRI_SOCKET` is just the first socket to be tried, since the service can start before niri and outlive it.
+
+### Config
+
+- `config.yaml` is read from the working directory. `/usr/bin/deej` changes to `~/.config/deej` for that reason.
+- Config fields get replaced on reload, so other files should read them through the accessors (`connection()`,
+  `sliderMapping()`, `sliderBehavior()`).
+- The directory is watched rather than the file, so that saving by replacing the file and symlinks work.
+
+### Logging
+
+`buildType` (set through `-ldflags`) decides: `dev` or nothing is debug level with colors and stack traces, `release` logs
+to `logs/`, and anything else (`arch`, `headless`, `local`) is info level for the journal. `--verbose` adds debug logs.
+
+## Slider config
+
+```yaml
+slider_mapping:       # numbers start at 0
+  0: master           # or mic, deej.current, deej.unmapped
+  1: [firefox, mpv]   # a group: every app in it gets the same volume
+  2:
+    - discord
+    - spotify
+```
+
+A single name followed by list items (`2: discord` and then `- spotify`) is invalid YAML. Changes apply on save.
+
+With `com_port: auto`, exactly one known USB serial adapter must be connected. Otherwise set `usb_vid`/`usb_pid`.
+
+## Arch package
+
+`packaging/arch` builds `deej-git`, which provides and conflicts with `deej`.
+
+```sh
+cd packaging/arch
+makepkg -sif          # not as root; asks for the sudo password to install
+systemctl --user daemon-reload
+systemctl --user restart deej.service
+```
+
+- **It packages the latest local commit**: uncommitted changes aren't included, and pushing isn't necessary.
+- makepkg updates `pkgver` in the PKGBUILD by itself. Committing that is optional.
+- If makepkg fails with "is not a clone of" or "unable to normalize alternate object path" (after moving the repository),
+  delete its caches: `rm -rf src pkg deej-git`. All of these, and the built packages, are ignored by git.
+- `.SRCINFO` is only needed for publishing to the AUR, and outdated: it still has GitHub as the source. Don't regenerate it
+  as is, since that would put the local path of this repository in it.
+- To go back to an older version: `sudo pacman -U deej-git-<version>-x86_64.pkg.tar.zst`.
+
+| Installed file | Purpose |
+| --- | --- |
+| `/usr/bin/deej` | Launcher, creates `~/.config/deej/config.yaml` if it's missing |
+| `/usr/lib/deej/deej` | The actual binary |
+| `/usr/lib/systemd/user/deej.service` | User service |
+| `/usr/share/deej/config.yaml` | Default config. Upgrading or removing the package never touches the user's |
+
+The service is deliberately not `PartOf=graphical-session.target`: it's started by `default.target`, so it would be stopped
+when logging out of niri but not started again by logging back in.
+
+## Troubleshooting
+
+```sh
+systemctl --user status deej.service
+journalctl --user -u deej.service -f
+ls -l /dev/serial/by-id/; fuser -v /dev/ttyUSB0     # is the board there, and who's using it?
+pactl list sink-inputs | grep -E 'Sink Input|application|media.name'     # what an app calls itself
+pactl get-default-sink; wpctl status
+niri msg focused-window
+```
+
+- *"Can't connect to the board"* is logged once per reason, not for every attempt. "device or resource busy" means another
+  program (or another deej) has the port open exclusively.
+- *A slider does nothing*: compare the target's name to what `pactl` says while the app is playing.
+
+## The maintainer's machine
+
+Not about deej's code, but related to it. Last checked on 2026-12-30; verify before relying on it.
+
+- Board: Arduino Nano clone (ATmega328P) with a CH340 (`1a86:7523`), 5 sliders, upstream's unmodified firmware. There's
+  no reason to flash it.
+- Sliders: `master`, `firefox`, `deej.current`, `discord`, `[spotify, tauon]`.
+- Outputs: Pebble V3 speakers (default), and KZ Castor IEMs on a Corsair VOID ELITE USB adapter (`1b1c:0a53`), which
+  WirePlumber renames to "KZ Castor Pro".
+
+### Microphone audible in the IEMs
+
+The Corsair adapter has two controls called "Headset Playback Volume", and PipeWire picks the wrong one as its volume:
+
+| Control | Actual purpose | Range | Should be |
+| --- | --- | --- | --- |
+| `numid=7` (index 0) | Microphone sidetone | 0-4096 (0 to +16 dB) | **0** |
+| `numid=9` (index 1) | Headphone volume | 0-55 (-50 to +5 dB) | 50 (0 dB). 55 can be too loud or clip |
+| `numid=5` | Automatic gain control | on/off | off |
+
+So changing the volume, for example with deej's master slider, made the microphone audible. This is fixed outside of this
+repository, and rebuilding deej has no effect on it:
+
+1. `~/.config/wireplumber/wireplumber.conf.d/52-corsair-no-sidetone.conf` is the actual fix. It sets
+   `api.alsa.soft-mixer = true` for the card, so that PipeWire changes the volume in software and leaves the controls alone.
+2. `~/.config/alsarestore.sh` sets `numid=7` to 0 and `numid=5` to off. niri runs it on login (`spawn-at-startup`), just in
+   case. The older version (`.bak`) restored the state of all cards from `~/.config/micloopoff.state`.
+
+If it comes back:
+
+```sh
+grep -l 1b1c:0a53 /proc/asound/card*/usbid        # card number, it can change. 4 is used below
+amixer -c 4 cget numid=7                          # should be 0, also after changing the volume
+pw-dump | grep api.alsa.soft-mixer                # should be true
+pactl list short sinks                            # does the name still match device.name in the WirePlumber rule?
+systemctl --user restart wireplumber && ~/.config/alsarestore.sh
+```
+
+To undo the fix, remove the WirePlumber rule, restore `alsarestore.sh.bak` and restart WirePlumber.
