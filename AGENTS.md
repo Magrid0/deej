@@ -138,7 +138,7 @@ systemctl --user restart deej.service
 ```
 
 - **It packages the latest local commit**: uncommitted changes aren't included, and pushing isn't necessary.
-- makepkg updates `pkgver` in the PKGBUILD by itself. Committing that is optional.
+- makepkg updates `pkgver` in the PKGBUILD by itself. Commit and push that too, after building the package.
 - If makepkg fails with "is not a clone of" or "unable to normalize alternate object path" (after moving the repository),
   delete its caches: `rm -rf src pkg deej-git`. All of these, and the built packages, are ignored by git.
 - `.SRCINFO` is only needed for publishing to the AUR, and outdated: it still has GitHub as the source. Don't regenerate it
