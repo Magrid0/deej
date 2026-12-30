@@ -124,3 +124,23 @@ func TestStuckClientDoesNotBlock(t *testing.T) {
 		t.Fatal("a client that doesn't read blocks deej")
 	}
 }
+
+func TestToMeterLevel(t *testing.T) {
+	for _, test := range []struct {
+		amplitude float64
+		volume    float32
+		want      float32
+	}{
+		{0, 1, 0},
+		{0.5, 0, 0},
+		{0.001, 1, 0},
+		{1, 1, 1},
+		{0.106, 1, 0.5},               // -19.5 dB
+		{0.106 * 0.125, 0.5, 0.5},     // the same at half the volume
+		{0.106 * 0.000125, 0.05, 0.5}, // and when it's almost off
+	} {
+		if got := toMeterLevel(test.amplitude, test.volume); got != test.want {
+			t.Errorf("%+v: got %v", test, got)
+		}
+	}
+}

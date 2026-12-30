@@ -14,8 +14,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// levelMeter shows what streams and outputs sound like at the moment, by recording
-// them. That's after their volume was applied, so there's nothing if they're muted.
+// levelMeter measures how loud the streams of apps are at the moment, by recording
+// them. That's after their volume was applied.
 //
 // This has its own connection, so that it can't get in the way of controlling
 // volumes, and closing it gets rid of all recordings.
@@ -38,16 +38,19 @@ type levelMeter struct {
 type recording struct {
 	samples  []float32 // the latest ones
 	received time.Time
-	spectrum *spectrum
 }
 
 const (
+	recordingRate  = 16000 // samples per second
 	bytesPerSample = 4
 
-	// suspended outputs stop sending anything
+	// how many samples a level is the average of. that's 64 ms, enough for low frequencies
+	levelSamples = 1024
+
+	// paused apps stop sending anything
 	recordingMaxAge = 250 * time.Millisecond
 
-	// apps that stop sending anything are probably paused
+	// recordings of paused apps don't continue when these do, so they have to be replaced
 	recordingRestartAge = 500 * time.Millisecond
 
 	recordingRetryInterval   = 250 * time.Millisecond
@@ -96,7 +99,7 @@ func (l *levelMeter) receive(message interface{}) {
 		for i := 0; i+bytesPerSample <= len(message.Data); i += bytesPerSample {
 			stream.samples = append(stream.samples, math.Float32frombits(binary.LittleEndian.Uint32(message.Data[i:])))
 		}
-		stream.samples = append([]float32{}, stream.samples[len(stream.samples)-spectrumSize:]...)
+		stream.samples = append([]float32{}, stream.samples[len(stream.samples)-levelSamples:]...)
 		stream.received = time.Now()
 	}
 }
@@ -106,9 +109,8 @@ func (l *levelMeter) recording(index uint32) *recording {
 	stream, ok := l.recordings[index]
 	if !ok {
 		stream = &recording{
-			samples:  make([]float32, spectrumSize),
+			samples:  make([]float32, levelSamples),
 			received: time.Now(),
-			spectrum: newSpectrum(),
 		}
 		l.recordings[index] = stream
 	}
@@ -131,8 +133,7 @@ func (l *levelMeter) watch(sources map[levelSource]bool) error {
 		silence := time.Since(l.recording(stream).received)
 		l.lock.Unlock()
 
-		// recordings of paused apps don't continue when these do
-		if sources[source] && (source.isOutput || silence < recordingRestartAge) {
+		if sources[source] && silence < recordingRestartAge {
 			continue
 		}
 
@@ -179,35 +180,30 @@ func (l *levelMeter) watch(sources map[levelSource]bool) error {
 }
 
 func (l *levelMeter) record(source levelSource) (uint32, error) {
-	sinkIndex, sinkInputIndex := source.index, uint32(proto.Undefined)
+	sinkInput := proto.GetSinkInputInfoReply{}
+	if err := l.client.Request(&proto.GetSinkInputInfo{SinkInputIndex: source.index}, &sinkInput); err != nil {
+		return 0, fmt.Errorf("get sink input: %w", err)
+	}
 
-	if !source.isOutput {
-		sinkInput := proto.GetSinkInputInfoReply{}
-		if err := l.client.Request(&proto.GetSinkInputInfo{SinkInputIndex: source.index}, &sinkInput); err != nil {
-			return 0, fmt.Errorf("get sink input: %w", err)
-		}
-
-		// PipeWire wouldn't answer until it continues
-		if sinkInput.Corked {
-			return 0, errors.New("paused")
-		}
-		sinkIndex, sinkInputIndex = sinkInput.SinkIndex, source.index
+	// PipeWire wouldn't answer until it continues
+	if sinkInput.Corked {
+		return 0, errors.New("paused")
 	}
 
 	sink := proto.GetSinkInfoReply{}
-	if err := l.client.Request(&proto.GetSinkInfo{SinkIndex: sinkIndex}, &sink); err != nil {
+	if err := l.client.Request(&proto.GetSinkInfo{SinkIndex: sinkInput.SinkIndex}, &sink); err != nil {
 		return 0, fmt.Errorf("get sink: %w", err)
 	}
 
 	request := proto.CreateRecordStream{
-		SampleSpec:             proto.SampleSpec{Format: proto.FormatFloat32LE, Channels: 1, Rate: spectrumRate},
+		SampleSpec:             proto.SampleSpec{Format: proto.FormatFloat32LE, Channels: 1, Rate: recordingRate},
 		ChannelMap:             proto.ChannelMap{proto.ChannelMono},
 		ChannelVolumes:         proto.ChannelVolumes{maxVolume},
 		SourceIndex:            sink.MonitorSourceIndex,
 		BufferMaxLength:        proto.Undefined,
-		BufferFragSize:         uint32(spectrumRate * levelsUpdateInterval / time.Second * bytesPerSample),
+		BufferFragSize:         uint32(recordingRate * levelsUpdateInterval / time.Second * bytesPerSample),
 		AdjustLatency:          true,
-		DirectOnInputIndex:     sinkInputIndex,
+		DirectOnInputIndex:     source.index,
 		NoMove:                 true,
 		DontInhibitAutoSuspend: true,
 
@@ -223,11 +219,12 @@ func (l *levelMeter) record(source levelSource) (uint32, error) {
 	return reply.StreamIndex, nil
 }
 
-// bars returns the current spectrum of a source, or nil if there's no sound
-func (l *levelMeter) bars(source levelSource) []float32 {
+// amplitude returns how loud a source is on average (RMS), as the amplitude of a
+// sine wave that's just as loud
+func (l *levelMeter) amplitude(source levelSource) float64 {
 	index, ok := l.streams[source]
 	if !ok {
-		return nil
+		return 0
 	}
 
 	l.lock.Lock()
@@ -235,10 +232,15 @@ func (l *levelMeter) bars(source levelSource) []float32 {
 
 	stream, ok := l.recordings[index]
 	if !ok || time.Since(stream.received) > recordingMaxAge {
-		return nil
+		return 0
 	}
 
-	return stream.spectrum.update(stream.samples)
+	sum := 0.0
+	for _, sample := range stream.samples {
+		sum += float64(sample) * float64(sample)
+	}
+
+	return math.Sqrt(2 * sum / levelSamples)
 }
 
 func (l *levelMeter) close() {

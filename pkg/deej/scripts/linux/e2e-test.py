@@ -403,17 +403,19 @@ noise_reduction: low
     # everything so far is just playing silence
     levels = Client("levels")
 
-    def loudest():
-        return [max(bars) for bars in levels.latest["levels"]["levels"]]
+    def current_levels():
+        return levels.latest["levels"]["levels"]
 
     time.sleep(1)
-    check("silence has no level", loudest, [0, 0, 0, 0, 0])
+    check("silence has no level", current_levels, [0, 0, 0, 0, 0])
     tone = play_tone("firefox")
     board.send("1023|1023|0|512|307")
-    check("sound has a level", lambda: [level > 0.8 for level in loudest()], [True, True, False, False, False])
-    check("a tone is in the middle", lambda: levels.latest["levels"]["levels"][1].index(max(levels.latest["levels"]["levels"][1])), 6)
+    check("sound has a level", lambda: [level > 0.8 for level in current_levels()], [True, True, False, False, False])
+    board.send("1023|307|0|512|307")
+    time.sleep(1)
+    check("levels don't depend on the volume", lambda: [level > 0.8 for level in current_levels()], [True, True, False, False, False])
     board.send("1023|0|0|512|307")
-    check("no level at a volume of 0", loudest, [0, 0, 0, 0, 0])
+    check("no level at a volume of 0", current_levels, [0, 0, 0, 0, 0])
     check("meters are recording", lambda: recordings() > 0, True)
     if shutil.which("mpv"):
         board.send("1023|1023|0|1023|307")
@@ -421,16 +423,16 @@ noise_reduction: low
 
         # levels are only sent if they change
         pulsing_tone = play_tone("firefox", pulsing=True)
-        check("another app has a level", lambda: loudest()[3] > 0.8, True)
+        check("another app has a level", lambda: current_levels()[3] > 0.8, True)
         player.pause(True)
-        check("paused app has no level", lambda: loudest()[3], 0)
+        check("paused app has no level", lambda: current_levels()[3], 0)
         time.sleep(1.5)
         before, count = recordings(), levels.received
         time.sleep(2)
         check("paused app doesn't slow down the others", lambda: levels.received - count > 25, True)
         check("recordings don't pile up", lambda: recordings() <= before, True)
         player.pause(False)
-        check("resumed app has a level", lambda: loudest()[3] > 0.8, True)
+        check("resumed app has a level", lambda: current_levels()[3] > 0.8, True)
 
         # it's paused before anyone starts watching now
         player.pause(True)

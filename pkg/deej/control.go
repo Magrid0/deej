@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -41,8 +42,8 @@ type controlServer struct {
 	board     boardMessage
 	positions positionsMessage
 
-	// what to measure for each slider
-	levelSources map[int][]levelSource
+	// what to measure for each slider, and its volume
+	levelSources map[int]map[levelSource]float32
 }
 
 type controlClient struct {
@@ -68,7 +69,11 @@ const (
 	// only while someone's watching
 	appsUpdateInterval   = 100 * time.Millisecond
 	levelsUpdateInterval = 33 * time.Millisecond
-	levelsRetryInterval  = time.Second
+
+	// both ends of the meters. music is usually between -30 and -10 dB on average
+	minLevelDecibels    = -36
+	maxLevelDecibels    = -3
+	levelsRetryInterval = time.Second
 
 	controlWriteTimeout = 5 * time.Second
 	maxControlReplies   = 32
@@ -125,8 +130,8 @@ type appsMessage struct {
 type levelsMessage struct {
 	Type string `json:"type"`
 
-	// by slider: a spectrum of everything on it, from low to high frequencies. each bar goes from 0 to 1
-	Levels [][]float32 `json:"levels"`
+	// by slider: how loud the loudest app on it is, from 0 to 1 on the scale of a meter
+	Levels []float32 `json:"levels"`
 }
 
 type appInfo struct {
@@ -446,7 +451,7 @@ func (c *controlServer) configChanged() {
 	c.publish(topicConfig, message)
 }
 
-func (c *controlServer) setApps(message appsMessage, levelSources map[int][]levelSource) {
+func (c *controlServer) setApps(message appsMessage, levelSources map[int]map[levelSource]float32) {
 	if c == nil {
 		return
 	}
@@ -531,8 +536,8 @@ func (c *controlServer) measureLevels() {
 		}
 
 		sources := map[levelSource]bool{}
-		for _, list := range sliderSources {
-			for _, source := range list {
+		for _, volumes := range sliderSources {
+			for source := range volumes {
 				sources[source] = true
 			}
 		}
@@ -543,20 +548,11 @@ func (c *controlServer) measureLevels() {
 			continue
 		}
 
-		// several sliders can have the same source, but it should only be updated once
-		bars := map[levelSource][]float32{}
-		for source := range sources {
-			bars[source] = meter.bars(source)
-		}
-
-		message := levelsMessage{Type: topicLevels, Levels: make([][]float32, sliderCount)}
+		message := levelsMessage{Type: topicLevels, Levels: make([]float32, sliderCount)}
 		for slider := range message.Levels {
-			message.Levels[slider] = make([]float32, spectrumBars)
-			for _, source := range sliderSources[slider] {
-				for bar, value := range bars[source] {
-					if value > message.Levels[slider][bar] {
-						message.Levels[slider][bar] = value
-					}
+			for source, volume := range sliderSources[slider] {
+				if level := toMeterLevel(meter.amplitude(source), volume); level > message.Levels[slider] {
+					message.Levels[slider] = level
 				}
 			}
 		}
@@ -567,8 +563,23 @@ func (c *controlServer) measureLevels() {
 	}
 }
 
+// toMeterLevel turns an amplitude into a level from 0 to 1 on a decibel scale. It's
+// the level before the app's volume, like that of a mixer's channels: meters would
+// hardly move at low volumes otherwise
+func toMeterLevel(amplitude float64, volume float32) float32 {
+	if amplitude <= 0 || volume <= 0 {
+		return 0
+	}
+
+	// PulseAudio's volumes are cubic
+	decibels := 20*math.Log10(amplitude) - 60*math.Log10(float64(volume))
+	level := (decibels - minLevelDecibels) / (maxLevelDecibels - minLevelDecibels)
+
+	return float32(math.Round(math.Max(0, math.Min(1, level))*100) / 100)
+}
+
 // describe lists what's playing, and what the targets from the config refer to
-func (m *sessionMap) describe() (appsMessage, map[int][]levelSource) {
+func (m *sessionMap) describe() (appsMessage, map[int]map[levelSource]float32) {
 	message := appsMessage{
 		Type:    topicApps,
 		Apps:    []appInfo{},
@@ -587,7 +598,17 @@ func (m *sessionMap) describe() (appsMessage, map[int][]levelSource) {
 
 	message.Focused = describeSessions(m.focusedSessions())
 
-	levelSources := map[int][]levelSource{}
+	levelSources := map[int]map[levelSource]float32{}
+	addLevelSource := func(slider int, session Session) {
+		if provider, ok := session.(levelSourceProvider); ok {
+			if source, ok := provider.LevelSource(); ok && !source.isOutput {
+				if levelSources[slider] == nil {
+					levelSources[slider] = map[levelSource]float32{}
+				}
+				levelSources[slider][source] = session.GetVolume()
+			}
+		}
+	}
 
 	m.deej.config.sliderMapping().iterate(func(sliderIdx int, targets []string) {
 		for _, target := range targets {
@@ -600,9 +621,12 @@ func (m *sessionMap) describe() (appsMessage, map[int][]levelSource) {
 			message.Targets[target] = describeSessions(sessions)
 
 			for _, session := range sessions {
-				if provider, ok := session.(levelSourceProvider); ok {
-					if source, ok := provider.LevelSource(); ok {
-						levelSources[sliderIdx] = append(levelSources[sliderIdx], source)
+				addLevelSource(sliderIdx, session)
+
+				// the output's own level would depend on the volumes of all apps
+				if session.Key() == masterSessionName && session.GetVolume() > 0 {
+					for _, app := range allSessions {
+						addLevelSource(sliderIdx, app)
 					}
 				}
 			}

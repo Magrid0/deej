@@ -48,7 +48,7 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 | `config_save.go` | Changes settings in the config file while keeping everything else in it |
 | `brightness.go` | `deej.brightness`, through `ddcutil` |
 | `control.go` | Socket for the UIs: live state, changing settings |
-| `levels_linux.go`, `spectrum.go` | Records apps and turns that into the bars that the UIs show |
+| `levels_linux.go` | Measures how loud apps are, for the UIs |
 | `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
 | `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
 | `serial_open_linux.go`, `serial_open_other.go` | Opens the port |
@@ -146,7 +146,7 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
 | to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
-| to UI | `levels` | `levels`: for each slider, the 15 bars of its apps' spectrum from low to high frequencies, 0 to 1 |
+| to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -36 to -3 dB |
 
 ```sh
 # needs socat
@@ -159,12 +159,12 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
   (`wine64-preloader`, `electron`).
 
-- Levels are a spectrum of 15 bars per slider, made by recording each app at 16 kHz (`levels_linux.go`) and transforming that 30
-  times per second (`spectrum.go`). They're for looking at rather than measuring: bars are relative to the loudest one of the
-  last seconds, because absolute levels hardly move with music, and even less at low volumes.
-- Apps are recorded after their volume and mute. This happens on a separate connection that's only open while someone watches
-  `levels`. Microphones are left out, since recording one turns on the desktop's microphone indicator. The recordings are called
-  "monitor" so that DankMaterialShell ignores them.
+- Levels work like the channel meters of a mixer: the average (RMS) of each app over 64 ms, 30 times per second, before its volume.
+  The scale is -36 to -3 dB, which is where music moves. After the volume, and on a scale that reaches silence, meters hardly
+  move at all. `master` shows the loudest app.
+- Apps can only be recorded after their volume, so it's calculated back. This happens on a separate connection that's only open
+  while someone watches `levels`. Microphones are left out, since recording one turns on the desktop's microphone indicator. The
+  recordings are called "monitor" so that DankMaterialShell ignores them.
 - PipeWire doesn't answer requests to record a paused (corked) app until it continues. So these are left out, and recordings are
   started again if nothing arrives any more. After a timeout, the connection has to be closed to get rid of the recording.
 
@@ -174,9 +174,9 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
   `FIVE_KNOBS`; other numbers of sliders get plain rows. A full turn is assumed to be 300 degrees.
 - The window saves every change immediately and offers to undo it. Adding an app that's on another knob moves it, since two
   knobs for the same app would fight each other.
-- The bars around a knob are its spectrum, with low frequencies at the top and mirrored to both sides. The ring is the knob's
-  position, and the dot on it marks the actual volume or brightness if that's somewhere else.
-- The UIs animate the bars themselves (fast rise, falling with gravity), at 60 to 80 frames per second at most.
+- The outer ring is the sound meter, with a segment that holds the peak for a second. The maintainer wants it to look like real
+  audio equipment, and disliked a spectrum around the knobs. The inner ring is the knob's position, and the dot on it marks the
+  actual volume or brightness if that's somewhere else.
 - Volume and brightness replace each other on a knob, since they make no sense together.
 - The widget only watches `board` until its popup opens.
 - After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. Keep
