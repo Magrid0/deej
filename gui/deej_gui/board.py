@@ -65,19 +65,28 @@ def knob_positions(count):
     ]
 
 
+def alignment_for_pointing_up(raw):
+    """By how many degrees a knob is turned to the right on its shaft, if it points up at this position."""
+    return round(SWEEP / 2 - SWEEP * raw / 1023)
+
+
 class Board(Gtk.Widget):
     __gtype_name__ = "DeejBoard"
 
-    __gsignals__ = {"knob-selected": (GObject.SignalFlags.RUN_FIRST, None, (int,))}
+    __gsignals__ = {
+        "knob-selected": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
+        "knob-clicked": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
+    }
 
     def __init__(self):
         super().__init__(hexpand=True, vexpand=True, focusable=True)
         self.set_cursor_from_name("default")
         self.update_property([Gtk.AccessibleProperty.LABEL], ["Board"])
 
-        self.knobs = []  # dicts with label, color, raw, volume, actual
+        self.knobs = []  # dicts with label, color, alignment, raw, volume, actual
         self.active = False
         self.selected = 0
+        self.shows_selection = True
         self._segment_paths = {}
         self._segment_stroke = Gsk.Stroke.new(2)
         self._levels = []
@@ -120,7 +129,7 @@ class Board(Gtk.Widget):
 
     def _looks_different(self, knobs):
         def look(knob):
-            return knob["label"], knob["color"], knob["volume"], knob["actual"], knob["raw"] is None
+            return *(knob[key] for key in ("label", "color", "alignment", "volume", "actual")), knob["raw"] is None
 
         return len(knobs) != len(self.knobs) or any(
             look(new) != look(old) or abs((new["raw"] or 0) - (old["raw"] or 0)) >= MIN_VISIBLE_CHANGE
@@ -132,6 +141,10 @@ class Board(Gtk.Widget):
             self.selected = index
             self.queue_draw()
             self.emit("knob-selected", index)
+
+    def set_shows_selection(self, shows_selection):
+        self.shows_selection = shows_selection
+        self.queue_draw()
 
     def _highlight(self, index):
         self._turned_at[index] = GLib.get_monotonic_time()
@@ -212,6 +225,7 @@ class Board(Gtk.Widget):
         index = self._knob_at(x, y)
         if index is not None:
             self.select(index)
+            self.emit("knob-clicked", index)
 
     def _on_motion(self, _controller, x, y):
         self.set_cursor_from_name("default" if self._knob_at(x, y) is None else "pointer")
@@ -334,9 +348,10 @@ class Board(Gtk.Widget):
 
         # selection, and a pulse for knobs that are being turned
         strength = self._highlight_strength(index)
-        if index == self.selected or strength:
+        selected = index == self.selected and self.shows_selection
+        if selected or strength:
             halo = accent.copy()
-            halo.alpha = max(0.22 if index == self.selected else 0, 0.6 * strength)
+            halo.alpha = max(0.22 if selected else 0, 0.6 * strength)
             self._circle(snapshot, x, y, 20.8, halo)
 
         self._draw_meter(snapshot, index, x, y)
@@ -353,6 +368,9 @@ class Board(Gtk.Widget):
             marker_x, marker_y = x + 15.2 * math.sin(marker), y - 15.2 * math.cos(marker)
             self._circle(snapshot, marker_x, marker_y, 2, accent)
             self._circle(snapshot, marker_x, marker_y, 1.2, color("white"))
+
+        # the rings are about the position, but the knob itself is drawn like the real one was put on
+        angle += knob["alignment"]
 
         # soft shadow to the lower right
         for offset, alpha in ((2.2, 0.08), (1.6, 0.1), (1.0, 0.14)):

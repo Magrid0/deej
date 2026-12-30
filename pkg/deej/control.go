@@ -113,6 +113,9 @@ type sliderSettings struct {
 	Targets []string `json:"targets"`
 	Name    string   `json:"name"`
 	Color   string   `json:"color"`
+
+	// in degrees, see CanonicalConfig
+	Alignment int `json:"alignment"`
 }
 
 type appsMessage struct {

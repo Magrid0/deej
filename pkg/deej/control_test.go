@@ -19,16 +19,17 @@ func TestSavingSettingsKeepsTheRestOfTheConfig(t *testing.T) {
 
 	inverted := true
 	updated, err := updateConfig(append(original, []byte("something_else: [1, 2] # mine\n")...), configSettings{
-		SliderMapping: map[int][]string{0: {"mic"}, 1: {"firefox", "My Game: Part 2"}, 3: nil, 7: {"true"}},
-		SliderNames:   map[int]string{2: "Current", 3: ""},
-		InvertSliders: &inverted,
+		SliderMapping:   map[int][]string{0: {"mic"}, 1: {"firefox", "My Game: Part 2"}, 3: nil, 7: {"true"}},
+		SliderNames:     map[int]string{2: "Current", 3: ""},
+		SliderAlignment: map[int]int{1: -12, 2: 0},
+		InvertSliders:   &inverted,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// all other lines have to be exactly the same, which includes comments and empty lines
-	want := string(original) + "something_else: [1, 2] # mine\nslider_names:\n  2: Current\n"
+	want := string(original) + "something_else: [1, 2] # mine\nslider_names:\n  2: Current\nslider_alignment:\n  1: -12\n"
 	want = strings.Replace(want, "  0: master\n", "  0: mic\n", 1)
 	want = strings.Replace(want, "  1: firefox\n", "  1: [firefox, 'My Game: Part 2']\n", 1)
 	want = strings.Replace(want, "  3: discord\n", "", 1)
@@ -63,6 +64,7 @@ func TestUnsavableSettings(t *testing.T) {
 		"long target":     {SliderMapping: map[int][]string{1: {long}}},
 		"line break":      {SliderNames: map[int]string{1: control}},
 		"color":           {SliderColors: map[int]string{1: color}},
+		"alignment":       {SliderAlignment: map[int]int{1: 181}},
 		"noise reduction": {NoiseReduction: &color},
 	} {
 		if settings.validate() == nil {

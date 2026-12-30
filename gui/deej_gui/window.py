@@ -1,5 +1,7 @@
 """The window itself, which edits whichever knob is selected."""
 
+import json
+import os
 import sys
 
 import gi
@@ -9,7 +11,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from .board import DEFAULT_CAP_COLOR, Board  # noqa: E402
+from .board import DEFAULT_CAP_COLOR, Board, alignment_for_pointing_up  # noqa: E402
 from .client import Client  # noqa: E402
 from .targets import BRIGHTNESS, SPECIAL_TARGETS, normalize, slider_label, target_icon, target_name  # noqa: E402
 
@@ -20,6 +22,31 @@ NOISE_LEVELS = [
     ("default", "Normal"),
     ("high", "High: for knobs that jump around"),
 ]
+
+
+# how long to wait for further changes before saving
+SAVE_DELAY = 600
+
+
+class WindowState:
+    """What the window looked like last time."""
+
+    def __init__(self):
+        self.path = os.path.join(GLib.get_user_state_dir(), "deej", "window.json")
+        try:
+            with open(self.path) as f:
+                self.values = dict(json.load(f))
+        except (OSError, ValueError, TypeError):
+            self.values = {}
+
+    def set(self, key, value):
+        self.values[key] = value
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "w") as f:
+                json.dump(self.values, f)
+        except OSError:
+            pass  # it's not that important
 
 
 def percentage(volume):
@@ -216,25 +243,44 @@ class SettingsDialog(Adw.PreferencesDialog):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="deej", default_width=1040, default_height=600)
+        super().__init__(application=app, title="deej", default_width=1040, default_height=660)
         self.set_size_request(360, 480)
         self.client = Client()
         self._shown_targets = None
         self._updating = False
+        self.state = WindowState()
+
+        # a change of the alignment that isn't in deej's config yet
+        self._new_alignment = {}
+        self._alignment_timer = 0
 
         self.board = Board()
         self.board.connect("knob-selected", lambda _board, _index: self.update_knob())
+        self.board.connect("knob-clicked", lambda _board, _index: self.panel_button.set_active(True))
 
         self.banner = Adw.Banner(title="deej isn't running", button_label="Start")
         self.banner.connect("button-clicked", lambda _banner: self.start_deej())
 
         self.settings_button = icon_button("emblem-system-symbolic", "Board settings", self.show_settings)
+        self.panel_button = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic", tooltip_text="Show knob settings (F9)")
         header = Adw.HeaderBar()
+        header.pack_end(self.panel_button)
         header.pack_end(self.settings_button)
 
         self.content = Gtk.Box(spacing=0)
         self.content.append(self._padded(self.board))
-        self.content.append(self._build_panel())
+        self.panel_revealer = Gtk.Revealer(
+            child=self._build_panel(), transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT, hexpand=False
+        )
+        self.content.append(self.panel_revealer)
+        self.panel_button.connect("toggled", self._on_panel_toggled)
+        self.panel_button.set_active(self.state.values.get("panel", True))
+        self._on_panel_toggled(self.panel_button)
+
+        shortcuts = Gtk.ShortcutController(scope=Gtk.ShortcutScope.GLOBAL)
+        toggle = Gtk.CallbackAction.new(lambda *_: self.panel_button.set_active(not self.panel_button.get_active()) or True)
+        shortcuts.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string("F9"), action=toggle))
+        self.add_controller(shortcuts)
 
         self.toasts = Adw.ToastOverlay(child=self.content)
         view = Adw.ToolbarView(content=self.toasts)
@@ -246,11 +292,21 @@ class Window(Adw.ApplicationWindow):
         narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 800sp"))
         narrow.add_setter(self.content, "orientation", Gtk.Orientation.VERTICAL)
         narrow.add_setter(self.panel, "width-request", -1)
+        narrow.add_setter(self.panel_revealer, "transition-type", Gtk.RevealerTransitionType.SLIDE_UP)
         self.add_breakpoint(narrow)
 
         self.client.connect("changed", self._on_changed)
+        self.connect("close-request", lambda *_: self._save_alignment())
         self.connect("notify::suspended", lambda *_: self.client.set_live(not self.is_suspended()))
         self.update()
+
+    def _on_panel_toggled(self, button):
+        shown = button.get_active()
+        self.panel_revealer.set_reveal_child(shown)
+        self.panel_revealer.set_vexpand(shown)  # or else it takes space from the board in narrow windows
+        self.board.set_shows_selection(shown)
+        if shown != self.state.values.get("panel", True):
+            self.state.set("panel", shown)
 
     def _padded(self, child):
         box = Gtk.Box(margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
@@ -287,12 +343,26 @@ class Window(Adw.ApplicationWindow):
         color_row.add_suffix(self.color)
         looks.add(color_row)
 
-        reading = Adw.PreferencesGroup(title="Reading")
+        reading = Adw.PreferencesGroup(title="Position")
         page.add(reading)
         self.reading = Adw.ActionRow(title="From the board", subtitle="0 to 1023")
         self.reading_value = Gtk.Label(css_classes=["numeric", "title-4"])
         self.reading.add_suffix(self.reading_value)
         reading.add(self.reading)
+
+        self.align_button = Gtk.Button(label="It points up", valign=Gtk.Align.CENTER)
+        self.align_button.connect("clicked", lambda _button: self.align_pointing_up())
+        self.align_reset = icon_button("edit-undo-symbolic", "Forget the calibration", lambda: self.set_alignment(0))
+        align = Adw.ActionRow(title="Calibrate", subtitle="Point the real knob straight up, then press")
+        align.add_suffix(self.align_reset)
+        align.add_suffix(self.align_button)
+        reading.add(align)
+
+        self.alignment = Adw.SpinRow.new_with_range(-180, 180, 1)
+        self.alignment.set_title("Fine-tune")
+        self.alignment.set_subtitle("Degrees to the right")
+        self.alignment.connect("notify::value", self._on_alignment)
+        reading.add(self.alignment)
 
         self.panel = page
         page.set_size_request(380, -1)
@@ -314,6 +384,8 @@ class Window(Adw.ApplicationWindow):
         elif topic == "levels":
             self.board.set_levels(self.client.levels)
         else:
+            if topic == "config" and not self._alignment_timer:
+                self._new_alignment.clear()
             self.update()
 
     def update(self):
@@ -361,6 +433,7 @@ class Window(Adw.ApplicationWindow):
                 {
                     "label": slider_label(slider, index),
                     "color": slider["color"],
+                    "alignment": self.shown_alignment(index),
                     "raw": raw,
                     "volume": volume,
                     "actual": self.client.actual_value(index),
@@ -382,6 +455,9 @@ class Window(Adw.ApplicationWindow):
         self.color.set_rgba(rgba)
         self.color_reset.set_visible(bool(slider["color"]))
 
+        self.alignment.set_value(self.shown_alignment(self.selected))
+        self.align_reset.set_visible(self.shown_alignment(self.selected) != 0)
+
         self._shown_knob = self.selected
         self._updating = False
 
@@ -392,7 +468,9 @@ class Window(Adw.ApplicationWindow):
 
     def update_reading(self):
         raw, _ = self.client.position(self.selected) or (None, None)
-        self.reading_value.set_label("–" if raw is None or not self.client.board_connected else str(raw))
+        known = raw is not None and self.client.board_connected
+        self.reading_value.set_label(str(raw) if known else "–")
+        self.align_button.set_sensitive(known)
 
     def update_targets(self):
         slider = self.client.slider(self.selected)
@@ -442,6 +520,7 @@ class Window(Adw.ApplicationWindow):
             if error:
                 self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(f"Not saved: {error}")))
                 self._shown_targets = None
+                self._new_alignment.clear()
                 self.update()
             elif description:
                 toast = Adw.Toast(title=GLib.markup_escape_text(description), button_label="Undo", timeout=5)
@@ -485,6 +564,50 @@ class Window(Adw.ApplicationWindow):
 
     def _set_color(self, value):
         self.change({"slider_colors": {self.selected: value}})
+
+    def shown_alignment(self, slider):
+        return self._new_alignment.get(slider, self.client.slider(slider).get("alignment", 0))
+
+    def align_pointing_up(self):
+        self.set_alignment(alignment_for_pointing_up(self.client.position(self.selected)[0]))
+
+    def set_alignment(self, degrees):
+        """Saves it right away, and offers to undo that."""
+        self._save_alignment()
+        slider = self.selected
+        before = self.shown_alignment(slider)
+        if degrees == before:
+            return
+
+        # show it right away
+        self._new_alignment[slider] = degrees
+        self.update_board()
+        self.update_knob()
+
+        name = slider_label(self.client.slider(slider), slider)
+        self.change(
+            {"slider_alignment": {slider: degrees}},
+            f"Calibrated {name}" if degrees else f"Forgot the calibration of {name}",
+            {"slider_alignment": {slider: before}},
+        )
+
+    def _on_alignment(self, row, _property):
+        if self._updating:
+            return
+
+        # show it right away, but only save it once it stays like that
+        self._new_alignment[self.selected] = round(row.get_value())
+        self.update_board()
+        if self._alignment_timer:
+            GLib.source_remove(self._alignment_timer)
+        self._alignment_timer = GLib.timeout_add(SAVE_DELAY, self._save_alignment)
+
+    def _save_alignment(self):
+        """Saves what was fine-tuned, if that hasn't happened yet."""
+        if self._alignment_timer:
+            GLib.source_remove(self._alignment_timer)
+            self._alignment_timer = 0
+            self.change({"slider_alignment": dict(self._new_alignment)})
 
     def show_add(self):
         slider = self.selected

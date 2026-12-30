@@ -143,7 +143,7 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to deej | `set` | `settings`: only what changes, see `configSettings`. Empty values remove a slider's setting |
 | to UI | `result` | Answer to both, with the request's `id` and an `error` (empty if it worked) |
 | to UI | `board` | `connected`, `port`, `problem`, available `ports`, deej's `version` |
-| to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
+| to UI | `config` | `sliders` (targets, name, color, alignment), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
 | to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
 | to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to -6 dB |
@@ -176,6 +176,10 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - The outer ring is the sound meter, with a segment that holds the peak for a second. The maintainer wants it to look like real
   audio equipment, and disliked a spectrum around the knobs. The inner ring is the knob's position, and the dot on it marks the
   actual volume or brightness if that's somewhere else.
+- Caps aren't put on the potentiometers at the same angle, so knobs can be calibrated (`slider_alignment`, in degrees). This only
+  turns the drawn knob, the rings and values stay the same.
+- The panel next to the board can be hidden. The window remembers that in `~/.local/state/deej/window.json`, since it's not
+  something that deej needs to know.
 - Volume and brightness replace each other on a knob, since they make no sense together.
 - The widget only watches `board` until its popup opens.
 - After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. Keep

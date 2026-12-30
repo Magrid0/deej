@@ -137,7 +137,7 @@ class Client(GObject.Object):
         return max((int(slider) + 1 for slider in self.latest.get("config", {}).get("sliders", {})), default=0)
 
     def slider(self, index):
-        empty = {"targets": [], "name": "", "color": ""}
+        empty = {"targets": [], "name": "", "color": "", "alignment": 0}
         return self.latest.get("config", {}).get("sliders", {}).get(str(index), empty)
 
     def position(self, index):

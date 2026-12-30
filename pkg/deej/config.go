@@ -38,6 +38,10 @@ type CanonicalConfig struct {
 	SliderNames  map[int]string
 	SliderColors map[int]string
 
+	// by how many degrees a knob points further to the right than its position says,
+	// depending on how it was put on the potentiometer
+	SliderAlignment map[int]int
+
 	// called whenever the config has been (re)loaded
 	onLoad func()
 
@@ -87,6 +91,7 @@ const (
 	configKeyNoiseReductionLevel = "noise_reduction"
 	configKeySliderNames         = "slider_names"
 	configKeySliderColors        = "slider_colors"
+	configKeySliderAlignment     = "slider_alignment"
 
 	defaultBaudRate = 9600
 )
@@ -392,6 +397,19 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.SliderNames = cc.sliderStrings(configKeySliderNames)
 	cc.SliderColors = cc.sliderStrings(configKeySliderColors)
+
+	cc.SliderAlignment = map[int]int{}
+	for slider, value := range cc.sliderStrings(configKeySliderAlignment) {
+		degrees, err := strconv.Atoi(value)
+		if err != nil || !isValidAlignment(degrees) {
+			cc.logger.Warnw("Ignoring invalid alignment, these should be from -180 to 180",
+				"key", configKeySliderAlignment,
+				"invalidValue", value)
+			continue
+		}
+
+		cc.SliderAlignment[slider] = degrees
+	}
 
 	cc.logger.Debug("Populated config fields from vipers")
 

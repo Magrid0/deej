@@ -23,6 +23,9 @@ type configSettings struct {
 	SliderNames   map[int]string   `json:"slider_names"`
 	SliderColors  map[int]string   `json:"slider_colors"`
 
+	// in degrees, see CanonicalConfig
+	SliderAlignment map[int]int `json:"slider_alignment"`
+
 	InvertSliders  *bool   `json:"invert_sliders"`
 	NoiseReduction *string `json:"noise_reduction"`
 	COMPort        *string `json:"com_port"`
@@ -36,6 +39,10 @@ const (
 )
 
 var colorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+func isValidAlignment(degrees int) bool {
+	return degrees >= -180 && degrees <= 180
+}
 
 func (settings *configSettings) validate() error {
 	checkText := func(what string, value string) error {
@@ -84,6 +91,15 @@ func (settings *configSettings) validate() error {
 		}
 		if color != "" && !colorPattern.MatchString(color) {
 			return fmt.Errorf("invalid color %q", color)
+		}
+	}
+
+	for slider, degrees := range settings.SliderAlignment {
+		if err := checkSlider(slider); err != nil {
+			return err
+		}
+		if !isValidAlignment(degrees) {
+			return fmt.Errorf("invalid alignment %d", degrees)
 		}
 	}
 
@@ -205,6 +221,7 @@ func updateConfig(content []byte, settings configSettings) ([]byte, error) {
 		{configKeySliderMapping, map[int]*yaml.Node{}},
 		{configKeySliderNames, map[int]*yaml.Node{}},
 		{configKeySliderColors, map[int]*yaml.Node{}},
+		{configKeySliderAlignment, map[int]*yaml.Node{}},
 	}
 
 	for slider, targets := range settings.SliderMapping {
@@ -215,6 +232,12 @@ func updateConfig(content []byte, settings configSettings) ([]byte, error) {
 	}
 	for slider, color := range settings.SliderColors {
 		sections[2].values[slider] = optionalStringNode(color)
+	}
+	for slider, degrees := range settings.SliderAlignment {
+		sections[3].values[slider] = nil
+		if degrees != 0 {
+			sections[3].values[slider] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(degrees)}
+		}
 	}
 
 	for _, section := range sections {
@@ -426,9 +449,10 @@ func (cc *CanonicalConfig) describe() configMessage {
 
 	addSlider := func(slider int, targets []string) {
 		message.Sliders[slider] = sliderSettings{
-			Targets: append([]string{}, targets...),
-			Name:    cc.SliderNames[slider],
-			Color:   cc.SliderColors[slider],
+			Targets:   append([]string{}, targets...),
+			Name:      cc.SliderNames[slider],
+			Color:     cc.SliderColors[slider],
+			Alignment: cc.SliderAlignment[slider],
 		}
 	}
 
@@ -436,6 +460,9 @@ func (cc *CanonicalConfig) describe() configMessage {
 		for slider := range names {
 			addSlider(slider, nil)
 		}
+	}
+	for slider := range cc.SliderAlignment {
+		addSlider(slider, nil)
 	}
 	cc.SliderMapping.iterate(addSlider)
 

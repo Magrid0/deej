@@ -14,11 +14,14 @@ slider_mapping:
   3: discord
   4: spotify
 
-# optional labels and knob colors for deej's settings window, by slider number
+# optional labels, knob colors, and how far knobs are turned to the right on their potentiometers (in degrees),
+# for how deej's settings window shows them, by slider number
 # slider_names:
 #   1: Browser
 # slider_colors:
 #   1: "#ff8800"
+# slider_alignment:
+#   1: -12
 
 # set this to true if you want the controls inverted (i.e. top is 0%, bottom is 100%)
 invert_sliders: false

@@ -337,6 +337,7 @@ PluginComponent {
                 levels: root.levels?.levels ?? []
                 actualOf: root.actualValue
                 colorOf: index => root.config?.sliders[index]?.color || "#f1eee6"
+                alignmentOf: index => root.config?.sliders[index]?.alignment ?? 0
                 labelOf: root.sliderLabel
                 appsOf: root.sliderApps
                 assignable: root.assignableApps
@@ -366,6 +367,7 @@ PluginComponent {
         property var assignable: () => []
         property var sliderOf: target => -1
         property var colorOf: index => "white"
+        property var alignmentOf: index => 0
         property var labelOf: index => ""
         property var appsOf: index => ""
 
@@ -592,7 +594,7 @@ PluginComponent {
                         anchors.centerIn: parent
                         width: 48
                         height: 48
-                        rotation: knob.angle
+                        rotation: knob.angle + view.alignmentOf(knob.index)
                         preferredRendererType: Shape.CurveRenderer
 
                         ShapePath {
