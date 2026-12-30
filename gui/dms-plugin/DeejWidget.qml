@@ -55,7 +55,7 @@ PluginComponent {
         return names[target.toLowerCase()] || target.charAt(0).toUpperCase() + target.slice(1);
     }
 
-    // the apps that a slider controls right now
+    // the apps that a slider controls right now, unless its label says the same already
     function sliderApps(index) {
         const names = [];
         for (const target of config?.sliders[index]?.targets ?? []) {
@@ -66,7 +66,8 @@ PluginComponent {
                     names.push(app.name);
             }
         }
-        return names.join(", ");
+        const text = names.join(", ");
+        return text.toLowerCase() === sliderLabel(index).toLowerCase() ? "" : text;
     }
 
     onTopicsChanged: watch()
