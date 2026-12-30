@@ -14,12 +14,17 @@ FIVE_KNOBS = [(0.18, 0.27), (0.50, 0.27), (0.82, 0.27), (0.34, 0.65), (0.66, 0.6
 # potentiometers turn from about 7 to 5 o'clock
 SWEEP = 300
 
-# the sound meter around each knob, up to which level its segments have which color
-METER_SEGMENTS = 30
-METER_COLORS = [(0.7, "#2fae5e"), (0.9, "#e8b01c"), (1, "#e0413f")]
-METER_FALL_PER_SECOND = 1.2
+# the bars around each knob: low frequencies are at the top, high ones at both ends
+BARS_INNER, BARS_OUTER = 18, 25.5
+BARS_WIDTH = 1.9
+BARS_COLORS = [(0, "#2fae5e"), (0.45, "#8fbf2f"), (0.7, "#f0b323"), (1, "#e5383b")]
 
-MAX_FRAMES_PER_SECOND = 32
+# bars rise almost immediately, and fall faster and faster
+BARS_RISE_SECONDS = 0.03
+BARS_GRAVITY = 7
+
+# screens with 144 Hz get every other frame
+MAX_FRAMES_PER_SECOND = 80
 
 # how far the actual value has to be from the knob to be marked
 MIN_MARKED_DIFFERENCE = 0.03
@@ -74,10 +79,8 @@ class Board(Gtk.Widget):
         self.knobs = []  # dicts with label, color, raw, volume, actual
         self.active = False
         self.selected = 0
-        self._segment_paths = {}
-        self._segment_stroke = Gsk.Stroke.new(2)
         self._levels = []
-        self._shown_levels = {}
+        self._bars = {}  # by knob: lists of [height, speed]
         self._last_frame = None
         self._turned_at = {}
         self._turn_start = {}
@@ -134,7 +137,7 @@ class Board(Gtk.Widget):
 
     def set_levels(self, levels):
         self._levels = levels
-        if any(levels):
+        if any(any(bars) for bars in levels):
             self._animate()
 
     def _animate(self):
@@ -147,30 +150,43 @@ class Board(Gtk.Widget):
         if self._last_frame and now - self._last_frame < 1e6 / MAX_FRAMES_PER_SECOND:
             return GLib.SOURCE_CONTINUE
 
-        fall = (now - (self._last_frame or now)) / 1e6 * METER_FALL_PER_SECOND
+        seconds = min(0.1, (now - (self._last_frame or now)) / 1e6)
         self._last_frame = now
 
-        # meters rise immediately and fall slowly, like on a mixer
-        previous = {index: self._lit_segments(index) for index in range(len(self.knobs))}
-        for index in range(len(self.knobs)):
-            level = self._levels[index] if self.active and index < len(self._levels) else 0
-            self._shown_levels[index] = max(level, self._shown_levels.get(index, 0) - fall)
-
+        moving = self._move_bars(seconds)
         highlighted = any(self._highlight_strength(index) > 0 for index in self._turned_at)
-        if highlighted or self._was_highlighted or previous != {i: self._lit_segments(i) for i in previous}:
+        if moving or highlighted or self._was_highlighted:
             self.queue_draw()
         self._was_highlighted = highlighted
 
-        if highlighted or any(self._shown_levels.values()):
+        if moving or highlighted:
             return GLib.SOURCE_CONTINUE
         self._tick = 0
         return GLib.SOURCE_REMOVE
 
+    def _move_bars(self, seconds):
+        moving = False
+
+        for index in range(len(self.knobs)):
+            levels = self._levels[index] if self.active and index < len(self._levels) else []
+            bars = self._bars.setdefault(index, [])
+            while len(bars) < len(levels):
+                bars.append([0, 0])
+
+            for number, bar in enumerate(bars):
+                level = levels[number] if number < len(levels) else 0
+                if level >= bar[0]:
+                    bar[0] += (level - bar[0]) * min(1, seconds / BARS_RISE_SECONDS)
+                    bar[1] = 0
+                else:
+                    bar[1] += BARS_GRAVITY * seconds
+                    bar[0] = max(level, bar[0] - bar[1] * seconds)
+                moving = moving or bar[0] > 0 or level > 0
+
+        return moving
+
     _was_highlighted = False
     _box = None
-
-    def _lit_segments(self, index):
-        return math.ceil(self._shown_levels.get(index, 0) * METER_SEGMENTS)
 
     def _highlight_strength(self, index):
         turned_at = self._turned_at.get(index)
@@ -320,9 +336,9 @@ class Board(Gtk.Widget):
         if index == self.selected or strength:
             halo = accent.copy()
             halo.alpha = max(0.22 if index == self.selected else 0, 0.6 * strength)
-            self._circle(snapshot, x, y, 20.8, halo)
+            self._circle(snapshot, x, y, 17.6, halo)
 
-        self._draw_meter(snapshot, index, x, y)
+        self._draw_bars(snapshot, index, x, y)
 
         stroke = Gsk.Stroke.new(1.6)
         stroke.set_line_cap(Gsk.LineCap.ROUND)
@@ -360,32 +376,38 @@ class Board(Gtk.Widget):
             self._draw_text(snapshot, f"{round(volume * 100)}%", x, y + 17, 4.2, "#3d3c37", bold=True)
         self._draw_label(snapshot, knob["label"], x, y + 25.5, index)
 
-    def _draw_meter(self, snapshot, index, x, y):
-        lit = self._lit_segments(index) if self.active else 0
-        start = 0
-
-        for limit, segment_color in METER_COLORS:
-            end = min(lit, round(limit * METER_SEGMENTS))
-            self._draw_segments(snapshot, x, y, start, end, color(segment_color))
-            start = max(start, end)
-        self._draw_segments(snapshot, x, y, lit, METER_SEGMENTS, color("black", 0.1))
-
-    def _draw_segments(self, snapshot, x, y, start, end, segment_color):
-        if start >= end:
+    def _draw_bars(self, snapshot, index, x, y):
+        bars = [height for height, _speed in self._bars.get(index, [])] if self.active else []
+        if not any(bars):
             return
 
-        if (start, end) not in self._segment_paths:
-            step = SWEEP / METER_SEGMENTS
-            builder = Gsk.PathBuilder()
-            for segment in range(start, end):
-                angle = -SWEEP / 2 + step * segment
-                builder.add_path(self._arc(0, 0, 18.4, angle + step * 0.15, angle + step * 0.85))
-            self._segment_paths[start, end] = builder.to_path()
+        # both sides mirror each other
+        bars = bars[::-1] + bars
+        step = SWEEP / len(bars)
 
-        snapshot.save()
-        snapshot.translate(point(x, y))
-        snapshot.append_stroke(self._segment_paths[start, end], self._segment_stroke, segment_color)
-        snapshot.restore()
+        builder = Gsk.PathBuilder()
+        for number, height in enumerate(bars):
+            if height < 0.02:
+                continue
+            angle = math.radians(-SWEEP / 2 + step * (number + 0.5))
+            outer = BARS_INNER + (BARS_OUTER - BARS_INNER) * height
+            builder.move_to(x + BARS_INNER * math.sin(angle), y - BARS_INNER * math.cos(angle))
+            builder.line_to(x + outer * math.sin(angle), y - outer * math.cos(angle))
+
+        stroke = Gsk.Stroke.new(BARS_WIDTH)
+        stroke.set_line_cap(Gsk.LineCap.ROUND)
+        size = BARS_OUTER + BARS_WIDTH
+        snapshot.push_stroke(builder.to_path(), stroke)
+        snapshot.append_radial_gradient(
+            rect(x - size, y - size, 2 * size, 2 * size),
+            point(x, y),
+            size,
+            size,
+            BARS_INNER / size,
+            BARS_OUTER / size,
+            [self._stop(offset, color(value)) for offset, value in BARS_COLORS],
+        )
+        snapshot.pop()
 
     def _draw_cap(self, snapshot, x, y, angle, cap_color):
         """The colored top, which has the shape of a drop that points outwards."""

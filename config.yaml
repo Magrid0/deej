@@ -2,7 +2,7 @@
 # you can use 'master' to indicate the master channel, or a list of process names to create a group
 # you can use 'mic' to control your mic input level (uses the default recording device)
 # you can use 'deej.unmapped' to control all apps that aren't bound to any slider (this ignores master, system, mic and device-targeting sessions)
-# you can use 'deej.current' to control the currently active app (Windows, and Linux under niri)
+# you can use 'deej.current' to control the currently active app, unless it has its own slider (Windows, and Linux under niri)
 # you can use 'deej.brightness' to control the brightness of external monitors instead of a volume (Linux, needs ddcutil)
 # windows only - you can use a device's full name, i.e. "Speakers (Realtek High Definition Audio)", to bind it. this works for both output and input devices
 # windows only - you can use 'system' to control the "system sounds" volume

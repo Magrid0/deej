@@ -382,13 +382,18 @@ noise_reduction: low
 
     # everything so far is just playing silence
     levels = Client("levels")
+
+    def loudest():
+        return [max(bars) for bars in levels.latest["levels"]["levels"]]
+
     time.sleep(1)
-    check("silence has no level", lambda: levels.latest["levels"]["levels"], [0, 0, 0, 0, 0])
+    check("silence has no level", loudest, [0, 0, 0, 0, 0])
     tone = play_tone("firefox")
     board.send("1023|1023|0|512|307")
-    check("sound has a level", lambda: [level > 0.8 for level in levels.latest["levels"]["levels"]], [True, True, False, False, False])
-    board.send("1023|512|0|512|307")
-    check("levels include the volume", lambda: 0.4 < levels.latest["levels"]["levels"][1] < 0.8, True)
+    check("sound has a level", lambda: [level > 0.8 for level in loudest()], [True, True, False, False, False])
+    check("a tone is in the middle", lambda: levels.latest["levels"]["levels"][1].index(max(levels.latest["levels"]["levels"][1])), 6)
+    board.send("1023|0|0|512|307")
+    check("no level at a volume of 0", loudest, [0, 0, 0, 0, 0])
     check("meters are recording", lambda: recordings() > 0, True)
     levels.socket.shutdown(socket.SHUT_RDWR)
     check("meters stop when nobody watches", recordings, 0)
@@ -399,9 +404,15 @@ noise_reduction: low
     # give it a different volume first, to see whether renaming a slider touches it
     window.update(app_id="firefox")
     board.send("512|205|819|512|307")
+    check("deej.current leaves apps with their own slider alone", lambda: app("firefox"), [0.2])
+    check("client still sees the focused app", lambda: ([a["name"] for a in client.latest["apps"]["focused"]], client.target("deej.current")), (["firefox"], []))
+    time.sleep(2.2)
+    streams = json.loads(pactl("-f", "json", "list", "sink-inputs"))
+    index = next(s["index"] for s in streams if s["properties"].get("application.name") == "firefox")
+    pactl("set-sink-input-volume", str(index), "60%")
     check("renaming a slider", lambda: client.set(slider_names={"1": "Browser"}, slider_colors={"1": "#ff8800"}), "")
     check("client sees new names", lambda: client.latest["config"]["sliders"]["1"]["name"], "Browser")
-    check("renaming doesn't touch volumes", lambda: app("firefox"), [0.47])
+    check("renaming doesn't touch volumes", lambda: app("firefox"), [0.6])
     check("assigning apps", lambda: client.set(slider_mapping={"3": ["discord", "other.exe"]}), "")
     check("assigned app gets its slider's volume", lambda: (app("other.exe"), app("firefox")), ([0.5], [0.2]))
     client.set(slider_mapping={"3": ["deej.brightness"]})

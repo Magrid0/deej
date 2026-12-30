@@ -57,11 +57,16 @@ func sliderMapFromConfigs(userMapping map[string][]string, internalMapping map[s
 	return resultMap
 }
 
+// iterate calls f for every slider. It works on a copy, so f can use the map as well
 func (m *sliderMap) iterate(f func(int, []string)) {
 	m.lock.Lock()
-	defer m.lock.Unlock()
-
+	entries := make(map[int][]string, len(m.m))
 	for key, value := range m.m {
+		entries[key] = value
+	}
+	m.lock.Unlock()
+
+	for key, value := range entries {
 		f(key, value)
 	}
 }

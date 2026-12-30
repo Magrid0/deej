@@ -558,21 +558,8 @@ func (m *sessionMap) adjustTargetVolumeGradually(target string, from float32, to
 		}
 
 		// even tiny changes count here, since they add up
-		volume = moveGradually(volume, from, to)
-		if err := session.SetVolume(volume); err != nil {
+		if err := session.SetVolume(moveGradually(volume, from, to)); err != nil {
 			lastError = fmt.Errorf("adjust session %q: %w", session.Key(), err)
-		}
-
-		// its own slider might have moved just before, but this one is newer
-		for pendingTarget := range m.pendingVolumes {
-			if m.sessionMatchesKey(session, pendingTarget) {
-				delete(m.pendingVolumes, pendingTarget)
-			}
-		}
-		for otherTarget := range m.targetVolumes {
-			if m.sessionMatchesKey(session, otherTarget) {
-				m.targetVolumes[otherTarget] = volume
-			}
 		}
 	}
 
@@ -639,25 +626,39 @@ func (m *sessionMap) sessionsForTarget(target string) []Session {
 
 	// get current active window
 	case specialTargetCurrentWindow:
-		nameGroups, err := util.GetCurrentWindowNames()
+		sessions := []Session{}
+		for _, session := range m.focusedSessions() {
 
-		// silently ignore errors here, as this is on deej's "hot path" (and
-		// the active window may be unavailable, or niri may not be running)
-		if err != nil {
-			return nil
-		}
-
-		for _, names := range nameGroups {
-			if sessions := m.get(names...); len(sessions) > 0 {
-				return sessions
+			// apps that have their own slider are left to that
+			if !m.sessionMapped(session) {
+				sessions = append(sessions, session)
 			}
 		}
 
-		return nil
+		return sessions
 
 	// get currently unmapped sessions
 	case specialTargetAllUnmapped:
 		return m.unmappedSessions
+	}
+
+	return nil
+}
+
+// focusedSessions returns the sessions of the currently active window
+func (m *sessionMap) focusedSessions() []Session {
+	nameGroups, err := util.GetCurrentWindowNames()
+
+	// silently ignore errors here, as this is on deej's "hot path" (and
+	// the active window may be unavailable, or niri may not be running)
+	if err != nil {
+		return nil
+	}
+
+	for _, names := range nameGroups {
+		if sessions := m.get(names...); len(sessions) > 0 {
+			return sessions
+		}
 	}
 
 	return nil

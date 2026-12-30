@@ -48,7 +48,7 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 | `config_save.go` | Changes settings in the config file while keeping everything else in it |
 | `brightness.go` | `deej.brightness`, through `ddcutil` |
 | `control.go` | Socket for the UIs: live state, changing settings |
-| `levels_linux.go` | Measures how loud apps are, for the UIs |
+| `levels_linux.go`, `spectrum.go` | Records apps and turns that into the bars that the UIs show |
 | `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
 | `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
 | `serial_open_linux.go`, `serial_open_other.go` | Opens the port |
@@ -83,8 +83,8 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   volumes get checked for another 2 seconds (`sessionSettleTime`), also if the session was there already when the slider
   moved, because it could be brand new. After that, deej leaves the volume alone until the slider moves, so it doesn't
   fight with other volume controls.
-- New streams start with the last volume that deej has set for their app (`targetVolumes`), whether that was by its own slider or
-  by `deej.current`. PipeWire remembers volumes by stream name, so e.g. Discord's pings would be at 100% during a quiet call.
+- New streams start with the last volume that deej has set for their app (`targetVolumes`). PipeWire remembers
+  volumes by stream name, so e.g. Discord's pings would be at 100% during a quiet call.
 - PulseAudio events trigger refreshes, except those about volume changes: deej causes these itself. When the connection is
   lost, refreshing reconnects, and gets retried every second. Refreshing on slider moves (every 45 s, or if a target isn't
   found) is mostly there for Windows, which has no events.
@@ -106,6 +106,8 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   `wine64-preloader`. The link between them is `SteamAppId` in the environment of the process that owns the stream, so
   sessions also go by `steam_app_<id>` (see `SteamWindowNames`). Such names work in the config, too. Plain Wine doesn't
   need this, since it calls windows like their `.exe`.
+- `deej.current` leaves apps alone that have their own slider, since the two would fight each other. `focused` in the control
+  socket's `apps` still includes them.
 - Popups (bars, launchers) take niri's focus without being windows, so `FocusedWindow` is empty while deej's own widget is
   open. The active window of the focused workspace is used then.
 - Special targets that can be anywhere (`movesGradually`: `deej.current` and `deej.brightness`) change from their actual value
@@ -144,7 +146,7 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
 | to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
-| to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to 0 dB |
+| to UI | `levels` | `levels`: for each slider, the 15 bars of its apps' spectrum from low to high frequencies, 0 to 1 |
 
 ```sh
 # needs socat
@@ -157,9 +159,12 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
   (`wine64-preloader`, `electron`).
 
-- Levels are measured by recording each app at 25 Hz with peak detection, after its volume and mute. This happens on a separate
-  connection that's only open while someone watches `levels`. Microphones are left out, since recording one turns on the
-  desktop's microphone indicator. The recordings are called "monitor" so that DankMaterialShell ignores them.
+- Levels are a spectrum of 15 bars per slider, made by recording each app at 16 kHz (`levels_linux.go`) and transforming that 30
+  times per second (`spectrum.go`). They're for looking at rather than measuring: bars are relative to the loudest one of the
+  last seconds, because absolute levels hardly move with music, and even less at low volumes.
+- Apps are recorded after their volume and mute. This happens on a separate connection that's only open while someone watches
+  `levels`. Microphones are left out, since recording one turns on the desktop's microphone indicator. The recordings are called
+  "monitor" so that DankMaterialShell ignores them.
 
 ### Window and widget
 
@@ -167,8 +172,9 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
   `FIVE_KNOBS`; other numbers of sliders get plain rows. A full turn is assumed to be 300 degrees.
 - The window saves every change immediately and offers to undo it. Adding an app that's on another knob moves it, since two
   knobs for the same app would fight each other.
-- The outer ring is the sound meter, the inner one the knob's position. The dot on it marks the actual volume or brightness if
-  that's somewhere else.
+- The bars around a knob are its spectrum, with low frequencies at the top and mirrored to both sides. The ring is the knob's
+  position, and the dot on it marks the actual volume or brightness if that's somewhere else.
+- The UIs animate the bars themselves (fast rise, falling with gravity), at 60 to 80 frames per second at most.
 - Volume and brightness replace each other on a knob, since they make no sense together.
 - The widget only watches `board` until its popup opens.
 - After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. Keep

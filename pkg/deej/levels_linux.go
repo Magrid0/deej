@@ -13,9 +13,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// levelMeter measures how loud streams and outputs are at the moment, after
-// applying their volume. It records them with a very low sample rate, where each
-// sample is the peak since the previous one.
+// levelMeter shows what streams and outputs sound like at the moment, by recording
+// them. That's after their volume was applied, so there's nothing if they're muted.
 //
 // This has its own connection, so that it can't get in the way of controlling
 // volumes, and closing it gets rid of all recordings.
@@ -27,22 +26,22 @@ type levelMeter struct {
 	// streams that record each source. only used by the goroutine that calls watch
 	streams map[levelSource]uint32
 
-	lock   sync.Mutex
-	closed bool
-	peaks  map[uint32]*streamPeak
+	lock       sync.Mutex
+	closed     bool
+	recordings map[uint32]*recording
 }
 
-type streamPeak struct {
-	value    float32
-	read     bool // whether the value was returned already, so that the next one replaces it
+type recording struct {
+	samples  []float32 // the latest ones
 	received time.Time
+	spectrum *spectrum
 }
 
 const (
-	peaksPerSecond = 25
+	bytesPerSample = 4
 
 	// suspended outputs stop sending anything
-	peakMaxAge = 250 * time.Millisecond
+	recordingMaxAge = 250 * time.Millisecond
 )
 
 func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
@@ -52,11 +51,11 @@ func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
 	}
 
 	l := &levelMeter{
-		logger:  logger.Named("levels"),
-		client:  client,
-		conn:    conn,
-		streams: map[levelSource]uint32{},
-		peaks:   map[uint32]*streamPeak{},
+		logger:     logger.Named("levels"),
+		client:     client,
+		conn:       conn,
+		streams:    map[levelSource]uint32{},
+		recordings: map[uint32]*recording{},
 	}
 	client.Callback = l.receive
 
@@ -79,22 +78,17 @@ func (l *levelMeter) receive(message interface{}) {
 		l.closed = true
 
 	case *proto.DataPacket:
-		peak, ok := l.peaks[message.StreamIndex]
+		stream, ok := l.recordings[message.StreamIndex]
 		if !ok {
-			peak = &streamPeak{}
-			l.peaks[message.StreamIndex] = peak
+			stream = &recording{samples: make([]float32, spectrumSize), spectrum: newSpectrum()}
+			l.recordings[message.StreamIndex] = stream
 		}
 
-		for i := 0; i+4 <= len(message.Data); i += 4 {
-			sample := math.Float32frombits(binary.LittleEndian.Uint32(message.Data[i:]))
-			value := float32(math.Abs(float64(sample)))
-
-			if peak.read || value > peak.value {
-				peak.value = value
-				peak.read = false
-			}
+		for i := 0; i+bytesPerSample <= len(message.Data); i += bytesPerSample {
+			stream.samples = append(stream.samples, math.Float32frombits(binary.LittleEndian.Uint32(message.Data[i:])))
 		}
-		peak.received = time.Now()
+		stream.samples = append([]float32{}, stream.samples[len(stream.samples)-spectrumSize:]...)
+		stream.received = time.Now()
 	}
 }
 
@@ -118,7 +112,7 @@ func (l *levelMeter) watch(sources map[levelSource]bool) error {
 		delete(l.streams, source)
 
 		l.lock.Lock()
-		delete(l.peaks, stream)
+		delete(l.recordings, stream)
 		l.lock.Unlock()
 	}
 
@@ -157,13 +151,12 @@ func (l *levelMeter) record(source levelSource) (uint32, error) {
 	}
 
 	request := proto.CreateRecordStream{
-		SampleSpec:             proto.SampleSpec{Format: proto.FormatFloat32LE, Channels: 1, Rate: peaksPerSecond},
+		SampleSpec:             proto.SampleSpec{Format: proto.FormatFloat32LE, Channels: 1, Rate: spectrumRate},
 		ChannelMap:             proto.ChannelMap{proto.ChannelMono},
 		ChannelVolumes:         proto.ChannelVolumes{maxVolume},
 		SourceIndex:            sink.MonitorSourceIndex,
 		BufferMaxLength:        proto.Undefined,
-		BufferFragSize:         4,
-		PeakDetect:             true,
+		BufferFragSize:         uint32(spectrumRate * levelsUpdateInterval / time.Second * bytesPerSample),
 		AdjustLatency:          true,
 		DirectOnInputIndex:     sinkInputIndex,
 		NoMove:                 true,
@@ -181,23 +174,22 @@ func (l *levelMeter) record(source levelSource) (uint32, error) {
 	return reply.StreamIndex, nil
 }
 
-// peak returns the highest amplitude since the last call, usually between 0 and 1
-func (l *levelMeter) peak(source levelSource) float32 {
-	stream, ok := l.streams[source]
+// bars returns the current spectrum of a source, or nil if there's no sound
+func (l *levelMeter) bars(source levelSource) []float32 {
+	index, ok := l.streams[source]
 	if !ok {
-		return 0
+		return nil
 	}
 
 	l.lock.Lock()
 	defer l.lock.Unlock()
 
-	peak, ok := l.peaks[stream]
-	if !ok || time.Since(peak.received) > peakMaxAge {
-		return 0
+	stream, ok := l.recordings[index]
+	if !ok || time.Since(stream.received) > recordingMaxAge {
+		return nil
 	}
-	peak.read = true
 
-	return peak.value
+	return stream.spectrum.update(stream.samples)
 }
 
 func (l *levelMeter) close() {

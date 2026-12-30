@@ -79,12 +79,6 @@ class AddDialog(Adw.Dialog):
         self.update()
         self.search.grab_focus()
 
-    def _current_slider(self, target):
-        for index in range(self.client.slider_count):
-            if any(normalize(target) == normalize(other) for other in self.client.slider(index)["targets"]):
-                return index
-        return None
-
     def _candidates(self):
         """Returns (target, name, description) for each group."""
         query = self.search.get_text().strip()
@@ -127,7 +121,7 @@ class AddDialog(Adw.Dialog):
         row = Adw.ActionRow(title=GLib.markup_escape_text(name), activatable=True)
         row.add_prefix(Gtk.Image(gicon=target_icon(target), pixel_size=24))
 
-        current = self._current_slider(target)
+        current = self.client.slider_of(target)
         if current == self.slider:
             description = "Already on this knob"
             row.set_sensitive(False)
@@ -139,13 +133,13 @@ class AddDialog(Adw.Dialog):
         return row
 
     def _pick(self, target):
-        self.on_pick(target, self._current_slider(target))
+        self.on_pick(target, self.client.slider_of(target))
         self.close()
 
     def _pick_first(self):
         playing, special, other = self._candidates()
         for target, _, _ in playing + other + special:
-            if self._current_slider(target) != self.slider:
+            if self.client.slider_of(target) != self.slider:
                 self._pick(target)
                 return
 
@@ -428,7 +422,13 @@ class Window(Adw.ApplicationWindow):
                 return ", ".join(f"{app['name']} at {percentage(app['volume'])}" for app in apps)
             if target.lower() == BRIGHTNESS:
                 return "No monitor can be controlled, or ddcutil isn't installed"
-            return "The focused window isn't playing anything" if target.lower() == "deej.current" else "Nothing is playing"
+            if target.lower() != "deej.current":
+                return "Nothing is playing"
+            for app in self.client.latest.get("apps", {}).get("focused", []):
+                slider = self.client.slider_of(app["target"])
+                if slider is not None:
+                    return f"{app['name']} has its own knob: {slider_label(self.client.slider(slider), slider)}"
+            return "The focused window isn't playing anything"
         if not apps:
             return "Not available" if target.lower() in SPECIAL_TARGETS else "Not playing anything"
         return f"At {percentage(apps[0]['volume'])}"

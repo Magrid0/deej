@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -68,11 +67,8 @@ const (
 
 	// only while someone's watching
 	appsUpdateInterval   = 100 * time.Millisecond
-	levelsUpdateInterval = 50 * time.Millisecond
+	levelsUpdateInterval = 33 * time.Millisecond
 	levelsRetryInterval  = time.Second
-
-	// the quietest sound that a level shows. with an app's volume at 30%, even loud music is only at about -35 dB
-	minLevelDecibels = -60
 
 	controlWriteTimeout = 5 * time.Second
 	maxControlReplies   = 32
@@ -122,15 +118,15 @@ type appsMessage struct {
 	// what each target from the config refers to at the moment
 	Targets map[string][]appInfo `json:"targets"`
 
-	// what's playing in the focused window
+	// what's playing in the focused window, even if that has its own slider
 	Focused []appInfo `json:"focused"`
 }
 
 type levelsMessage struct {
 	Type string `json:"type"`
 
-	// by slider: how loud everything on it is, from 0 to 1 on a decibel scale
-	Levels []float32 `json:"levels"`
+	// by slider: a spectrum of everything on it, from low to high frequencies. each bar goes from 0 to 1
+	Levels [][]float32 `json:"levels"`
 }
 
 type appInfo struct {
@@ -546,17 +542,20 @@ func (c *controlServer) measureLevels() {
 			continue
 		}
 
-		// several sliders can have the same source, but reading its peak resets it
-		peaks := map[levelSource]float32{}
+		// several sliders can have the same source, but it should only be updated once
+		bars := map[levelSource][]float32{}
 		for source := range sources {
-			peaks[source] = meter.peak(source)
+			bars[source] = meter.bars(source)
 		}
 
-		message := levelsMessage{Type: topicLevels, Levels: make([]float32, sliderCount)}
+		message := levelsMessage{Type: topicLevels, Levels: make([][]float32, sliderCount)}
 		for slider := range message.Levels {
+			message.Levels[slider] = make([]float32, spectrumBars)
 			for _, source := range sliderSources[slider] {
-				if level := toDecibelScale(peaks[source]); level > message.Levels[slider] {
-					message.Levels[slider] = level
+				for bar, value := range bars[source] {
+					if value > message.Levels[slider][bar] {
+						message.Levels[slider][bar] = value
+					}
 				}
 			}
 		}
@@ -565,17 +564,6 @@ func (c *controlServer) measureLevels() {
 		c.publish(topicLevels, message)
 		c.lock.Unlock()
 	}
-}
-
-// toDecibelScale turns an amplitude into a level from 0 to 1 that resembles how loud it sounds
-func toDecibelScale(amplitude float32) float32 {
-	if amplitude <= 0 {
-		return 0
-	}
-
-	level := 1 - 20*math.Log10(float64(amplitude))/minLevelDecibels
-
-	return float32(math.Round(math.Max(0, math.Min(1, level))*100) / 100)
 }
 
 // describe lists what's playing, and what the targets from the config refer to
@@ -596,7 +584,7 @@ func (m *sessionMap) describe() (appsMessage, map[int][]levelSource) {
 	}
 	message.Apps = describeSessions(allSessions)
 
-	message.Focused = describeSessions(m.sessionsForTarget(specialTargetTransformPrefix + specialTargetCurrentWindow))
+	message.Focused = describeSessions(m.focusedSessions())
 
 	levelSources := map[int][]levelSource{}
 

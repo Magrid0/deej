@@ -16,6 +16,6 @@ func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
 
 func (l *levelMeter) watch(sources map[levelSource]bool) error { return nil }
 
-func (l *levelMeter) peak(source levelSource) float32 { return 0 }
+func (l *levelMeter) bars(source levelSource) []float32 { return nil }
 
 func (l *levelMeter) close() {}

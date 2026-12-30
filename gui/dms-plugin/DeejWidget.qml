@@ -375,8 +375,23 @@ PluginComponent {
         readonly property real cellWidth: (width - 2 * Theme.spacingM) / 3
         readonly property real dialSize: 82
 
-        // the sound meter around each knob
-        readonly property int meterSegments: 30
+        // the bars around each knob: low frequencies are at the top, high ones at both ends
+        readonly property int barCount: 30
+        readonly property real barsInner: 36
+        readonly property real barsLength: 12
+
+        function barColor(height) {
+            const stops = [[0, "#43c275"], [0.45, "#a2cf45"], [0.7, "#f5bd37"], [1, "#ef5350"]];
+            for (let i = 1; i < stops.length; i++) {
+                if (height <= stops[i][0]) {
+                    const amount = (height - stops[i - 1][0]) / (stops[i][0] - stops[i - 1][0]);
+                    const from = Qt.color(stops[i - 1][1]);
+                    const to = Qt.color(stops[i][1]);
+                    return Qt.rgba(from.r + (to.r - from.r) * amount, from.g + (to.g - from.g) * amount, from.b + (to.b - from.b) * amount, 1);
+                }
+            }
+            return Qt.color("#ef5350");
+        }
 
         readonly property real labelHeight: Math.round(Theme.fontSizeMedium * 1.4)
         readonly property real appsHeight: Math.round(Theme.fontSizeSmall * 1.4)
@@ -427,27 +442,51 @@ PluginComponent {
                 readonly property real angle: view.sweep * (fraction - 0.5)
                 readonly property real actual: view.actualOf(index)
 
-                // meters rise immediately and fall slowly, like on a mixer
-                readonly property real level: view.active ? view.levels[index] ?? 0 : 0
-                property real shownLevel: 0
-                readonly property int litSegments: Math.ceil(shownLevel * view.meterSegments)
+                readonly property var levels: view.active ? view.levels[index] ?? [] : []
+                property var heights: []
+                property var speeds: []
+                property bool moving: false
 
-                onLevelChanged: {
-                    if (level >= shownLevel) {
-                        fall.stop();
-                        shownLevel = level;
-                    } else {
-                        fall.from = shownLevel;
-                        fall.to = level;
-                        fall.duration = (shownLevel - level) * 800;
-                        fall.restart();
-                    }
+                onLevelsChanged: {
+                    if (levels.some(level => level > 0))
+                        moving = true;
                 }
 
-                NumberAnimation {
-                    id: fall
-                    target: knob
-                    property: "shownLevel"
+                // bars rise almost immediately, and fall faster and faster
+                FrameAnimation {
+                    property real elapsed: 0
+
+                    running: knob.moving
+                    onRunningChanged: elapsed = 0
+                    onTriggered: {
+                        // more than about 75 frames per second would be a waste
+                        elapsed += frameTime;
+                        if (elapsed < 0.0125)
+                            return;
+                        const seconds = Math.min(0.1, elapsed);
+                        elapsed = 0;
+
+                        const heights = [];
+                        const speeds = [];
+                        let moving = false;
+                        for (let i = 0; i < view.barCount / 2; i++) {
+                            const level = knob.levels[i] ?? 0;
+                            let height = knob.heights[i] ?? 0;
+                            let speed = 0;
+                            if (level >= height) {
+                                height += (level - height) * Math.min(1, seconds / 0.03);
+                            } else {
+                                speed = (knob.speeds[i] ?? 0) + 7 * seconds;
+                                height = Math.max(level, height - speed * seconds);
+                            }
+                            heights.push(height);
+                            speeds.push(speed);
+                            moving = moving || height > 0 || level > 0;
+                        }
+                        knob.heights = heights;
+                        knob.speeds = speeds;
+                        knob.moving = moving;
+                    }
                 }
 
                 x: (view.width - rowLength * view.cellWidth) / 2 + (index % 3) * view.cellWidth
@@ -510,31 +549,37 @@ PluginComponent {
                     }
 
                     Repeater {
-                        model: view.meterSegments
+                        model: view.barCount
 
                         Item {
-                            id: segment
+                            id: bar
 
                             required property int index
 
-                            readonly property real position: (index + 1) / view.meterSegments
+                            // both sides mirror each other
+                            readonly property int number: index < view.barCount / 2 ? view.barCount / 2 - 1 - index : index - view.barCount / 2
+                            readonly property real level: knob.heights[number] ?? 0
 
                             anchors.centerIn: parent
-                            rotation: view.sweep * ((index + 0.5) / view.meterSegments - 0.5)
+                            rotation: view.sweep * ((index + 0.5) / view.barCount - 0.5)
 
                             Rectangle {
                                 x: -width / 2
-                                y: -view.dialSize / 2
-                                width: 4.6
-                                height: 4
-                                radius: 1
+                                y: -view.barsInner - height
+                                width: 3
+                                height: Math.max(width, bar.level * view.barsLength)
+                                radius: width / 2
                                 antialiasing: true
-                                color: {
-                                    if (segment.index >= knob.litSegments)
-                                        return Theme.withAlpha(Theme.surfaceText, 0.1);
-                                    if (segment.position <= 0.701)
-                                        return "#43c275";
-                                    return segment.position <= 0.901 ? "#f0c03a" : "#ef5350";
+                                visible: bar.level >= 0.02
+                                gradient: Gradient {
+                                    GradientStop {
+                                        position: 0
+                                        color: view.barColor(bar.level)
+                                    }
+                                    GradientStop {
+                                        position: 1
+                                        color: "#43c275"
+                                    }
                                 }
                             }
                         }

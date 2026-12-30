@@ -294,3 +294,23 @@ func TestSessionIsFoundByItsOwnNameWithDifferentPunctuation(t *testing.T) {
 		t.Fatalf("got %d matches, want 1", len(matches))
 	}
 }
+
+func TestSliderMapCanBeUsedWhileIterating(t *testing.T) {
+	config := &CanonicalConfig{SliderMapping: newSliderMap()}
+	config.SliderMapping.set(0, []string{"deej.current", "firefox"})
+
+	done := make(chan struct{})
+	go func() {
+		config.SliderMapping.iterate(func(int, []string) {
+			config.SliderMapping.iterate(func(int, []string) {})
+			config.SliderMapping.get(0)
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("using the slider map while iterating over it blocks")
+	}
+}

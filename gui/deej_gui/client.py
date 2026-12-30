@@ -5,6 +5,8 @@ import os
 
 from gi.repository import Gio, GLib, GObject
 
+from .targets import normalize
+
 TOPICS = ["board", "config", "positions", "apps"]
 
 # measuring these takes some work, so they're only used while someone can see them
@@ -155,6 +157,12 @@ class Client(GObject.Object):
     @property
     def levels(self):
         return self.latest.get("levels", {}).get("levels", [])
+
+    def slider_of(self, target):
+        for index in range(self.slider_count):
+            if any(normalize(target) == normalize(other) for other in self.slider(index)["targets"]):
+                return index
+        return None
 
     def target_apps(self, target):
         return self.latest.get("apps", {}).get("targets", {}).get(target, [])
