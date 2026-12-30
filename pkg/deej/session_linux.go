@@ -156,6 +156,16 @@ func (s *paSession) Aliases() []string {
 	return s.aliases
 }
 
+func (s *paSession) LevelSource() (levelSource, bool) {
+	return levelSource{index: s.sinkInputIndex}, true
+}
+
+// LevelSource leaves out the microphone. It would have to be recorded, and that
+// looks like someone's listening
+func (s *masterSession) LevelSource() (levelSource, bool) {
+	return levelSource{index: s.streamIndex, isOutput: true}, s.isOutput
+}
+
 // these run all kinds of apps, so their name says nothing about which one it is
 var genericProcessPattern = regexp.MustCompile(`^(wine(64)?(-preloader)?|electron\d*|python[\d.]*|java|gjs|mono)$`)
 

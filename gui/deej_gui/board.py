@@ -14,6 +14,16 @@ FIVE_KNOBS = [(0.18, 0.27), (0.50, 0.27), (0.82, 0.27), (0.34, 0.65), (0.66, 0.6
 # potentiometers turn from about 7 to 5 o'clock
 SWEEP = 300
 
+# the sound meter around each knob, up to which level its segments have which color
+METER_SEGMENTS = 30
+METER_COLORS = [(0.7, "#2fae5e"), (0.9, "#e8b01c"), (1, "#e0413f")]
+METER_FALL_PER_SECOND = 1.2
+
+MAX_FRAMES_PER_SECOND = 32
+
+# how far the actual value has to be from the knob to be marked
+MIN_MARKED_DIFFERENCE = 0.03
+
 DEFAULT_CAP_COLOR = "#f1eee6"
 HIGHLIGHT_SECONDS = 0.9
 
@@ -61,9 +71,14 @@ class Board(Gtk.Widget):
         self.set_cursor_from_name("default")
         self.update_property([Gtk.AccessibleProperty.LABEL], ["Board"])
 
-        self.knobs = []  # dicts with label, color, raw, volume
+        self.knobs = []  # dicts with label, color, raw, volume, actual
         self.active = False
         self.selected = 0
+        self._segment_paths = {}
+        self._segment_stroke = Gsk.Stroke.new(2)
+        self._levels = []
+        self._shown_levels = {}
+        self._last_frame = None
         self._turned_at = {}
         self._turn_start = {}
         self._tick = 0
@@ -100,7 +115,7 @@ class Board(Gtk.Widget):
 
     def _looks_different(self, knobs):
         def look(knob):
-            return knob["label"], knob["color"], knob["volume"], knob["raw"] is None
+            return knob["label"], knob["color"], knob["volume"], knob["actual"], knob["raw"] is None
 
         return len(knobs) != len(self.knobs) or any(
             look(new) != look(old) or abs((new["raw"] or 0) - (old["raw"] or 0)) >= MIN_VISIBLE_CHANGE
@@ -115,15 +130,47 @@ class Board(Gtk.Widget):
 
     def _highlight(self, index):
         self._turned_at[index] = GLib.get_monotonic_time()
+        self._animate()
+
+    def set_levels(self, levels):
+        self._levels = levels
+        if any(levels):
+            self._animate()
+
+    def _animate(self):
         if not self._tick:
+            self._last_frame = None
             self._tick = self.add_tick_callback(self._on_tick)
 
-    def _on_tick(self, _widget, _clock):
-        self.queue_draw()
-        if any(self._highlight_strength(index) > 0 for index in self._turned_at):
+    def _on_tick(self, _widget, clock):
+        now = clock.get_frame_time()
+        if self._last_frame and now - self._last_frame < 1e6 / MAX_FRAMES_PER_SECOND:
+            return GLib.SOURCE_CONTINUE
+
+        fall = (now - (self._last_frame or now)) / 1e6 * METER_FALL_PER_SECOND
+        self._last_frame = now
+
+        # meters rise immediately and fall slowly, like on a mixer
+        previous = {index: self._lit_segments(index) for index in range(len(self.knobs))}
+        for index in range(len(self.knobs)):
+            level = self._levels[index] if self.active and index < len(self._levels) else 0
+            self._shown_levels[index] = max(level, self._shown_levels.get(index, 0) - fall)
+
+        highlighted = any(self._highlight_strength(index) > 0 for index in self._turned_at)
+        if highlighted or self._was_highlighted or previous != {i: self._lit_segments(i) for i in previous}:
+            self.queue_draw()
+        self._was_highlighted = highlighted
+
+        if highlighted or any(self._shown_levels.values()):
             return GLib.SOURCE_CONTINUE
         self._tick = 0
         return GLib.SOURCE_REMOVE
+
+    _was_highlighted = False
+    _box = None
+
+    def _lit_segments(self, index):
+        return math.ceil(self._shown_levels.get(index, 0) * METER_SEGMENTS)
 
     def _highlight_strength(self, index):
         turned_at = self._turned_at.get(index)
@@ -189,7 +236,13 @@ class Board(Gtk.Widget):
         snapshot.translate(point(left, top))
         snapshot.scale(scale, scale)
 
-        self._draw_box(snapshot)
+        # everything that never changes is only drawn once
+        if self._box is None:
+            box = Gtk.Snapshot()
+            self._draw_box(box)
+            self._box = box.to_node()
+        snapshot.append_node(self._box)
+
         for index, (knob, center) in enumerate(zip(self.knobs, self._centers())):
             self._draw_knob(snapshot, index, knob, *center)
 
@@ -267,13 +320,22 @@ class Board(Gtk.Widget):
         if index == self.selected or strength:
             halo = accent.copy()
             halo.alpha = max(0.22 if index == self.selected else 0, 0.6 * strength)
-            self._circle(snapshot, x, y, 18, halo)
+            self._circle(snapshot, x, y, 20.8, halo)
+
+        self._draw_meter(snapshot, index, x, y)
 
         stroke = Gsk.Stroke.new(1.6)
         stroke.set_line_cap(Gsk.LineCap.ROUND)
         snapshot.append_stroke(self._arc(x, y, 15.2, -SWEEP / 2, SWEEP / 2), stroke, color("black", 0.2))
         if self.active and fraction > 0.004:
             snapshot.append_stroke(self._arc(x, y, 15.2, -SWEEP / 2, angle), stroke, accent)
+
+        actual = knob["actual"]
+        if self.active and actual is not None and abs(actual - (knob["volume"] or 0)) > MIN_MARKED_DIFFERENCE:
+            marker = math.radians(-SWEEP / 2 + SWEEP * actual)
+            marker_x, marker_y = x + 15.2 * math.sin(marker), y - 15.2 * math.cos(marker)
+            self._circle(snapshot, marker_x, marker_y, 2, accent)
+            self._circle(snapshot, marker_x, marker_y, 1.2, color("white"))
 
         # soft shadow to the lower right
         for offset, alpha in ((2.2, 0.08), (1.6, 0.1), (1.0, 0.14)):
@@ -293,9 +355,37 @@ class Board(Gtk.Widget):
 
         self._draw_cap(snapshot, x, y, angle, knob["color"] or DEFAULT_CAP_COLOR)
 
-        if knob["volume"] is not None and self.active:
-            self._draw_text(snapshot, f"{round(knob['volume'] * 100)}%", x, y + 15.3, 4.4, "#3d3c37", bold=True)
+        volume = knob["volume"] if actual is None else actual
+        if volume is not None and self.active:
+            self._draw_text(snapshot, f"{round(volume * 100)}%", x, y + 17, 4.2, "#3d3c37", bold=True)
         self._draw_label(snapshot, knob["label"], x, y + 25.5, index)
+
+    def _draw_meter(self, snapshot, index, x, y):
+        lit = self._lit_segments(index) if self.active else 0
+        start = 0
+
+        for limit, segment_color in METER_COLORS:
+            end = min(lit, round(limit * METER_SEGMENTS))
+            self._draw_segments(snapshot, x, y, start, end, color(segment_color))
+            start = max(start, end)
+        self._draw_segments(snapshot, x, y, lit, METER_SEGMENTS, color("black", 0.1))
+
+    def _draw_segments(self, snapshot, x, y, start, end, segment_color):
+        if start >= end:
+            return
+
+        if (start, end) not in self._segment_paths:
+            step = SWEEP / METER_SEGMENTS
+            builder = Gsk.PathBuilder()
+            for segment in range(start, end):
+                angle = -SWEEP / 2 + step * segment
+                builder.add_path(self._arc(0, 0, 18.4, angle + step * 0.15, angle + step * 0.85))
+            self._segment_paths[start, end] = builder.to_path()
+
+        snapshot.save()
+        snapshot.translate(point(x, y))
+        snapshot.append_stroke(self._segment_paths[start, end], self._segment_stroke, segment_color)
+        snapshot.restore()
 
     def _draw_cap(self, snapshot, x, y, angle, cap_color):
         """The colored top, which has the shape of a drop that points outwards."""

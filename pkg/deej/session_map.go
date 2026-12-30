@@ -33,6 +33,17 @@ type sessionMap struct {
 	// while it's playing something, so its slider can easily move before it does
 	pendingVolumes map[string]*pendingVolume
 
+	// the last volume that was set for each target, which its new streams get as well
+	targetVolumes map[string]float32
+
+	// streams that have been there since the last refresh or longer
+	knownStreams map[levelSource]bool
+
+	// where each slider was the last time it moved
+	sliderPositions map[int]float32
+
+	brightness *brightnessControl
+
 	refreshRequests  chan struct{}
 	describeRequests chan struct{}
 	stop             chan struct{}
@@ -44,6 +55,9 @@ type pendingVolume struct {
 
 	// when to stop checking on this volume, zero until it's applied for the first time
 	settledAt time.Time
+
+	// if set, this is just for these streams of the target
+	streams map[levelSource]bool
 }
 
 const (
@@ -60,6 +74,9 @@ const (
 
 	// targets all currently unmapped sessions (experimental)
 	specialTargetAllUnmapped = "unmapped"
+
+	// targets the brightness of external monitors
+	specialTargetBrightness = "brightness"
 
 	// this threshold constant assumes that re-acquiring all sessions is a kind of expensive operation,
 	// and needs to be limited in some manner. this value was previously user-configurable through a config
@@ -84,6 +101,9 @@ const (
 
 	// volumes closer than this are the same, considering what they go through when converted by the OS
 	volumeTolerance = 0.0005
+
+	// when moving gradually, a slider that's this close to the actual volume has caught up with it
+	caughtUpTolerance = 0.021
 )
 
 // this matches friendly device names (on Windows), e.g. "Headphones (Realtek Audio)"
@@ -99,6 +119,9 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 		aliases:          make(map[string][]Session),
 		sessionFinder:    sessionFinder,
 		pendingVolumes:   make(map[string]*pendingVolume),
+		sliderPositions:  make(map[int]float32),
+		targetVolumes:    make(map[string]float32),
+		brightness:       newBrightnessControl(logger),
 		refreshRequests:  make(chan struct{}, 1),
 		describeRequests: make(chan struct{}, 1),
 		stop:             make(chan struct{}),
@@ -117,6 +140,7 @@ func (m *sessionMap) initialize() error {
 	}
 
 	// subscribe before returning, so that nothing is missed
+	go m.brightness.work()
 	go m.run(m.deej.config.SubscribeToChanges(), m.deej.serial.SubscribeToSliderMoveEvents())
 
 	return nil
@@ -162,6 +186,7 @@ func (m *sessionMap) run(configReloads <-chan bool, sliderMoves <-chan SliderMov
 
 			// these might not be mapped anymore. every slider is about to report its value again anyway
 			m.pendingVolumes = make(map[string]*pendingVolume)
+			m.targetVolumes = make(map[string]float32)
 			m.refreshSessions(true)
 
 		case <-sessionChanges:
@@ -199,6 +224,7 @@ func (m *sessionMap) requestDescription() {
 // release stops the session map and its session finder. It should only be called once, after initialize
 func (m *sessionMap) release() error {
 	close(m.stop)
+	close(m.brightness.stop)
 	<-m.stopped
 
 	if err := m.sessionFinder.Release(); err != nil {
@@ -260,7 +286,55 @@ func (m *sessionMap) refreshSessions(force bool) {
 
 	m.lastRefreshError = ""
 	m.logger.Debug("Re-acquired sessions successfully")
+	m.addVolumesForNewStreams()
 	m.applyPendingVolumes()
+}
+
+// addVolumesForNewStreams makes new streams start with the volume of their app.
+// Apps often have several, and otherwise e.g. notification sounds would have an
+// entirely different volume. Existing streams keep theirs, since it could have
+// been changed by something else.
+func (m *sessionMap) addVolumesForNewStreams() {
+	streams := map[levelSource]bool{}
+
+	for _, sessions := range m.m {
+		for _, session := range sessions {
+			provider, ok := session.(levelSourceProvider)
+			if !ok {
+				continue
+			}
+
+			stream, _ := provider.LevelSource()
+			if stream.isOutput {
+				continue
+			}
+
+			streams[stream] = true
+			if m.knownStreams[stream] {
+				continue
+			}
+
+			for target, volume := range m.targetVolumes {
+				if !m.sessionMatchesKey(session, target) {
+					continue
+				}
+
+				pending, ok := m.pendingVolumes[target]
+				if !ok {
+					pending = &pendingVolume{volume: volume, streams: map[levelSource]bool{}}
+					m.pendingVolumes[target] = pending
+				}
+
+				// or else it's for all of them already
+				if pending.streams != nil {
+					pending.streams[stream] = true
+					pending.settledAt = time.Now().Add(sessionSettleTime)
+				}
+			}
+		}
+	}
+
+	m.knownStreams = streams
 }
 
 // returns true if a session is not currently mapped to any slider, false otherwise
@@ -325,6 +399,11 @@ func (m *sessionMap) sessionMatchesKey(session Session, key string) bool {
 }
 
 func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
+	previousPosition, ok := m.sliderPositions[event.SliderID]
+	if !ok {
+		previousPosition = event.PercentValue
+	}
+	m.sliderPositions[event.SliderID] = event.PercentValue
 
 	// first of all, ensure our session map isn't moldy
 	if m.lastSessionRefresh.Add(maxTimeBetweenSessionRefreshes).Before(time.Now()) {
@@ -347,11 +426,16 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 	for _, target := range targets {
 
 		// nobody touched this slider, so don't mess with whichever app happens to be focused right now
-		if event.Initial && isCurrentWindowTarget(target) {
+		if event.Initial && movesGradually(target) {
 			continue
 		}
 
-		found, err := m.moveTargetVolume(target, event.PercentValue)
+		if isSpecialTarget(target, specialTargetBrightness) {
+			m.brightness.turn(previousPosition, event.PercentValue)
+			continue
+		}
+
+		found, err := m.moveTargetVolume(target, previousPosition, event.PercentValue)
 		if err != nil {
 			m.logger.Debugw("Volume adjustment failed, refreshing sessions and retrying", "target", target, "error", err)
 			adjustmentFailed = true
@@ -372,21 +456,27 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 	m.refreshSessions(adjustmentFailed)
 
 	for _, target := range retryTargets {
-		if _, err := m.moveTargetVolume(target, event.PercentValue); err != nil {
+		if _, err := m.moveTargetVolume(target, previousPosition, event.PercentValue); err != nil {
 			m.logger.Warnw("Failed to set target session volume after refresh", "target", target, "error", err)
 		}
 	}
 }
 
 // adjustTargetVolume applies the requested volume to every session matching the
-// given target. It reports whether there were any and, if an adjustment failed,
-// the last error encountered.
-func (m *sessionMap) adjustTargetVolume(target string, volume float32) (bool, error) {
+// given target, or if there are any streams given, just to those. It reports
+// whether there were any and, if an adjustment failed, the last error encountered.
+func (m *sessionMap) adjustTargetVolume(target string, volume float32, streams map[levelSource]bool) (bool, error) {
 	sessions := m.sessionsForTarget(target)
 
 	var lastError error
 
 	for _, session := range sessions {
+		if provider, ok := session.(levelSourceProvider); ok && streams != nil {
+			if stream, _ := provider.LevelSource(); !streams[stream] {
+				continue
+			}
+		}
+
 		if err := setSessionVolume(session, volume); err != nil {
 			lastError = fmt.Errorf("adjust session %q: %w", session.Key(), err)
 		}
@@ -397,8 +487,12 @@ func (m *sessionMap) adjustTargetVolume(target string, volume float32) (bool, er
 
 // moveTargetVolume is adjustTargetVolume for when a slider moves: if the target
 // isn't available right now, the volume is applied once it is.
-func (m *sessionMap) moveTargetVolume(target string, volume float32) (bool, error) {
-	found, err := m.adjustTargetVolume(target, volume)
+func (m *sessionMap) moveTargetVolume(target string, previousPosition float32, volume float32) (bool, error) {
+	if movesGradually(target) {
+		return m.adjustTargetVolumeGradually(target, previousPosition, volume)
+	}
+
+	found, err := m.adjustTargetVolume(target, volume, nil)
 
 	// special targets aren't worth waiting for, by then they'd refer to something else
 	if targetHasSpecialTransform(target) {
@@ -414,6 +508,7 @@ func (m *sessionMap) moveTargetVolume(target string, volume float32) (bool, erro
 	}
 
 	m.pendingVolumes[target] = pending
+	m.targetVolumes[target] = volume
 
 	return found, err
 }
@@ -422,7 +517,7 @@ func (m *sessionMap) moveTargetVolume(target string, volume float32) (bool, erro
 // to appear, and makes sure that they stick
 func (m *sessionMap) applyPendingVolumes() {
 	for target, pending := range m.pendingVolumes {
-		found, err := m.adjustTargetVolume(target, pending.volume)
+		found, err := m.adjustTargetVolume(target, pending.volume, pending.streams)
 
 		switch {
 		case !found || err != nil:
@@ -448,6 +543,59 @@ func (m *sessionMap) hasSettlingVolumes() bool {
 	return false
 }
 
+// adjustTargetVolumeGradually changes every session starting from its own volume
+func (m *sessionMap) adjustTargetVolumeGradually(target string, from float32, to float32) (bool, error) {
+	sessions := m.sessionsForTarget(target)
+
+	var lastError error
+
+	for _, session := range sessions {
+		volume := session.GetVolume()
+
+		if stale, ok := session.(staleAwareSession); ok && stale.IsStale() {
+			lastError = fmt.Errorf("adjust session %q: session is stale", session.Key())
+			continue
+		}
+
+		// even tiny changes count here, since they add up
+		volume = moveGradually(volume, from, to)
+		if err := session.SetVolume(volume); err != nil {
+			lastError = fmt.Errorf("adjust session %q: %w", session.Key(), err)
+		}
+
+		// its own slider might have moved just before, but this one is newer
+		for pendingTarget := range m.pendingVolumes {
+			if m.sessionMatchesKey(session, pendingTarget) {
+				delete(m.pendingVolumes, pendingTarget)
+			}
+		}
+		for otherTarget := range m.targetVolumes {
+			if m.sessionMatchesKey(session, otherTarget) {
+				m.targetVolumes[otherTarget] = volume
+			}
+		}
+	}
+
+	return len(sessions) > 0, lastError
+}
+
+// moveGradually returns the new volume for when a slider moves between two
+// positions, but isn't necessarily where the volume is, because what it controls
+// has changed in the meantime. The volume moves in the same direction without
+// jumping, and they meet at the end of the slider at the latest.
+func moveGradually(volume float32, from float32, to float32) float32 {
+	switch {
+	case math.Abs(float64(volume-from)) < caughtUpTolerance:
+		return to
+	case to < from:
+		return volume * to / from
+	case to > from:
+		return 1 - (1-volume)*(1-to)/(1-from)
+	}
+
+	return volume
+}
+
 func setSessionVolume(session Session, volume float32) error {
 	currentVolume := session.GetVolume()
 
@@ -466,8 +614,14 @@ func targetHasSpecialTransform(target string) bool {
 	return strings.HasPrefix(strings.ToLower(target), specialTargetTransformPrefix)
 }
 
-func isCurrentWindowTarget(target string) bool {
-	return strings.ToLower(target) == specialTargetTransformPrefix+specialTargetCurrentWindow
+func isSpecialTarget(target string, name string) bool {
+	return strings.ToLower(target) == specialTargetTransformPrefix+name
+}
+
+// movesGradually tells whether something can have an entirely different volume than its slider's
+// position. The slider then changes it from there, instead of making it jump
+func movesGradually(target string) bool {
+	return isSpecialTarget(target, specialTargetCurrentWindow) || isSpecialTarget(target, specialTargetBrightness)
 }
 
 // sessionsForTarget returns all sessions a target from the config refers to at the moment

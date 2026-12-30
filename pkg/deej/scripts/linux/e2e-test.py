@@ -12,10 +12,12 @@ Requires pipewire, wireplumber, pipewire-pulse, pactl and pacat.
 """
 
 import json
+import math
 import os
 import pty
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,9 +42,29 @@ for path in (RUNTIME, DEEJ_DIR, WIREPLUMBER_CONFIG):
     os.makedirs(path, mode=0o700)
 
 NO_BUS = f"unix:path={ROOT}/no-bus"
+
+# never touch the real monitor
+BIN = f"{ROOT}/bin"
+BRIGHTNESS = f"{ROOT}/brightness"
+os.mkdir(BIN)
+with open(BRIGHTNESS, "w") as f:
+    f.write("25")
+with open(f"{BIN}/ddcutil", "w") as f:
+    f.write(f"""\
+#!/bin/sh
+sleep 0.1
+case "$1" in
+    detect) printf 'Invalid display\\n   I2C bus:          /dev/i2c-3\\n\\nDisplay 1\\n   I2C bus:          /dev/i2c-7\\n   Monitor:          ABC:Fake Monitor:123\\n' ;;
+    getvcp) [ "$4" = 7 ] && echo "VCP 10 C $(cat {BRIGHTNESS}) 100" ;;
+    setvcp) [ "$5" = 7 ] && echo "$3" > {BRIGHTNESS} ;;
+esac
+""")
+os.chmod(f"{BIN}/ddcutil", 0o755)
+
 ENV = dict(
     os.environ,
     HOME=ROOT,
+    PATH=f"{BIN}:{os.environ['PATH']}",
     XDG_RUNTIME_DIR=RUNTIME,
     PIPEWIRE_RUNTIME_DIR=RUNTIME,
     PULSE_RUNTIME_PATH=f"{RUNTIME}/pulse",
@@ -99,6 +121,23 @@ def app(name):
 def play(name, binary=None, env={}):
     properties = [f"--property=application.name={name}", f"--property=application.process.binary={binary or name}"]
     return start("pacat", "--playback", "--raw", *properties, "/dev/zero", log="pacat", env=env)
+
+
+def play_tone(name):
+    path = f"{ROOT}/tone"
+    with open(path, "wb") as f:
+        for i in range(44100 * 10):
+            f.write(struct.pack("<hh", *[int(16000 * math.sin(i / 16))] * 2))
+    return start("pacat", "--playback", "--raw", f"--property=application.name={name}", path, log="pacat")
+
+
+def recordings():
+    return len(pactl("list", "short", "source-outputs").splitlines())
+
+
+def brightness():
+    with open(BRIGHTNESS) as f:
+        return int(f.read() or -1)
 
 
 def add_sink(name):
@@ -181,8 +220,17 @@ def run_niri(focused_window):
     listener.listen()
     while True:
         connection, _ = listener.accept()
-        connection.recv(100)
-        connection.sendall((json.dumps({"Ok": {"FocusedWindow": focused_window}}) + "\n").encode())
+        request = json.loads(connection.recv(100))
+        reply = {
+            # popups take the focus away without being windows
+            "FocusedWindow": None if focused_window.get("popup") else {"id": 5, **focused_window},
+            "Workspaces": [
+                {"id": 1, "is_focused": False, "active_window_id": 4},
+                {"id": 2, "is_focused": True, "active_window_id": 5},
+            ],
+            "Windows": [{"id": 4, "app_id": "firefox", "pid": None, "title": ""}, {"id": 5, **focused_window}],
+        }[request]
+        connection.sendall((json.dumps({"Ok": {request: reply}}) + "\n").encode())
         connection.close()
 
 
@@ -248,6 +296,20 @@ noise_reduction: low
     tauon = play("tauon")
     check("group member that starts later", lambda: (app("spotify"), app("tauon")), ([0.3], [0.3]))
 
+    # after deej has stopped checking on it
+    time.sleep(2.2)
+    streams = json.loads(pactl("-f", "json", "list", "sink-inputs"))
+    index = next(s["index"] for s in streams if s["properties"].get("application.name") == "firefox")
+    pactl("set-sink-input-volume", str(index), "90%")
+    ping = play("firefox ping", "firefox")
+    check("another stream of the same app gets its volume", lambda: app("firefox ping"), [0.2])
+    time.sleep(2.2)
+    check("existing streams keep theirs", lambda: app("firefox"), [0.9])
+    ping.kill()
+    ping.wait()
+    board.send("512|307|512|512|307")
+    board.send("512|205|512|512|307")
+
     board.send("512|9999|512|512|307")
     check("corrupted value is ignored", lambda: app("firefox"), [0.2])
     board.send("512|205|512|512|307")
@@ -268,6 +330,11 @@ noise_reduction: low
     time.sleep(1)
     check("deej.current is left alone unless its slider moves", lambda: app("mygame"), [1.0])
     board.send("512|205|717|512|307")
+    check("deej.current doesn't jump", lambda: (app("mygame"), app("spotify")), ([1.0], [0.3]))
+    board.send("512|205|359|512|307")
+    check("deej.current goes down gradually", lambda: app("mygame"), [0.5])
+    board.send("512|205|0|512|307")
+    board.send("512|205|717|512|307")
     check("deej.current prefers app names over titles", lambda: (app("mygame"), app("spotify")), ([0.7], [0.3]))
 
     # what Proton games look like, next to another Wine program
@@ -279,8 +346,9 @@ noise_reduction: low
     check(
         "deej.current finds Proton games",
         lambda: (app("MyGame-Win64-Shipping.exe"), app("other.exe"), app("spotify")),
-        ([0.39], [1.0], [0.3]),
+        ([0.56], [1.0], [0.3]),
     )
+    board.send("512|205|0|512|307")
     board.send("512|205|717|512|307")
 
     client = Client("board", "config", "positions", "apps")
@@ -306,16 +374,51 @@ noise_reduction: low
     )
     check("invalid settings are refused", lambda: client.set(slider_colors={"1": "red"}), 'invalid color "red"')
 
+    check("client sees the focused app", lambda: [a["name"] for a in client.latest["apps"]["focused"]], ["MyGame-Win64-Shipping"])
+    window["popup"] = True
+    time.sleep(0.5)
+    check("popups don't hide the focused app", lambda: [a["name"] for a in client.latest["apps"]["focused"]], ["MyGame-Win64-Shipping"])
+    window["popup"] = False
+
+    # everything so far is just playing silence
+    levels = Client("levels")
+    time.sleep(1)
+    check("silence has no level", lambda: levels.latest["levels"]["levels"], [0, 0, 0, 0, 0])
+    tone = play_tone("firefox")
+    board.send("1023|1023|0|512|307")
+    check("sound has a level", lambda: [level > 0.8 for level in levels.latest["levels"]["levels"]], [True, True, False, False, False])
+    board.send("1023|512|0|512|307")
+    check("levels include the volume", lambda: 0.4 < levels.latest["levels"]["levels"][1] < 0.8, True)
+    check("meters are recording", lambda: recordings() > 0, True)
+    levels.socket.shutdown(socket.SHUT_RDWR)
+    check("meters stop when nobody watches", recordings, 0)
+    tone.kill()
+    tone.wait()
+    board.send("512|205|717|512|307")
+
     # give it a different volume first, to see whether renaming a slider touches it
     window.update(app_id="firefox")
     board.send("512|205|819|512|307")
     check("renaming a slider", lambda: client.set(slider_names={"1": "Browser"}, slider_colors={"1": "#ff8800"}), "")
     check("client sees new names", lambda: client.latest["config"]["sliders"]["1"]["name"], "Browser")
-    check("renaming doesn't touch volumes", lambda: app("firefox"), [0.8])
+    check("renaming doesn't touch volumes", lambda: app("firefox"), [0.47])
     check("assigning apps", lambda: client.set(slider_mapping={"3": ["discord", "other.exe"]}), "")
     check("assigned app gets its slider's volume", lambda: (app("other.exe"), app("firefox")), ([0.5], [0.2]))
+    client.set(slider_mapping={"3": ["deej.brightness"]})
+    check("client sees the brightness", lambda: client.target("deej.brightness"), [("Fake Monitor", 0.25)])
+    board.send("512|205|819|256|307")
+    check("brightness goes down gradually", brightness, 13)
+    for value in range(256, 1024, 64):
+        board.line = f"512|205|819|{value}|307"
+        time.sleep(0.03)
+    board.send("512|205|819|1023|307")
+    check("brightness reaches the end", brightness, 100)
+    with open(BRIGHTNESS, "w") as f:
+        f.write("40")
     client.set(slider_mapping={"3": ["discord"]})
     time.sleep(0.5)
+    board.send("512|205|819|512|307")
+    check("reassigned slider leaves the brightness alone", brightness, 40)
 
     board.send("307|205|717")
     check("board with fewer sliders than the config", lambda: sink("A"), 0.3)

@@ -7,8 +7,8 @@ import qs.DCommon.Common
 import qs.DCommon.Widgets
 import qs.Modules.Plugins
 
-// A bar button that opens a live view of the board. Changing settings is up to
-// deej's window. See AGENTS.md for the messages.
+// A bar button that opens a live view of the board. Right-clicking a knob puts an
+// app on it, all other settings are up to deej's window. See AGENTS.md for the messages.
 //
 // Everything is in this file, since a running shell doesn't notice when others
 // are added or changed
@@ -19,12 +19,17 @@ PluginComponent {
     property var config: null
     property var positions: null
     property var apps: null
+    property var levels: null
+
+    // the result of the last change, and what reverts it
+    property string message: ""
+    property var undoMapping: null
 
     readonly property bool running: socket.linkUp
     readonly property bool boardConnected: running && (board?.connected ?? false)
 
     // everything else is only needed while someone's looking
-    readonly property var topics: interactionActive ? ["board", "config", "positions", "apps"] : ["board"]
+    readonly property var topics: interactionActive ? ["board", "config", "positions", "apps", "levels"] : ["board"]
 
     readonly property string status: {
         if (!running)
@@ -53,7 +58,8 @@ PluginComponent {
             "master": "Master",
             "mic": "Mic",
             "deej.current": "Current",
-            "deej.unmapped": "Others"
+            "deej.unmapped": "Others",
+            "deej.brightness": "Brightness"
         };
         const target = slider.targets[0].replace(/\.exe$/, "");
         return names[target.toLowerCase()] || target.charAt(0).toUpperCase() + target.slice(1);
@@ -74,7 +80,89 @@ PluginComponent {
         return text.toLowerCase() === sliderLabel(index).toLowerCase() ? "" : text;
     }
 
+    // deej changes these from where they are, instead of making them jump to the slider's position
+    function actualValue(index) {
+        for (const target of config?.sliders[index]?.targets ?? []) {
+            if (["deej.current", "deej.brightness"].includes(target.toLowerCase()) && apps?.targets[target]?.length > 0)
+                return apps.targets[target][0].volume;
+        }
+        return -1;
+    }
+
+    // names are compared like deej does it
+    function sameTarget(a, b) {
+        const normalize = name => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+        return normalize(a) === normalize(b);
+    }
+
+    function sliderOf(target) {
+        for (const index in config?.sliders ?? {}) {
+            if (config.sliders[index].targets.some(other => sameTarget(other, target)))
+                return Number(index);
+        }
+        return -1;
+    }
+
+    // what can be put on a knob: the focused app, and then everything else that's playing
+    function assignableApps() {
+        const all = apps?.apps ?? [];
+        const isFocused = app => (apps?.focused ?? []).some(focused => focused.target === app.target);
+        return all.filter(isFocused).map(app => ({
+                    "app": app,
+                    "focused": true
+                })).concat(all.filter(app => !isFocused(app)).map(app => ({
+                    "app": app,
+                    "focused": false
+                })));
+    }
+
+    function assign(index, app) {
+        const before = {};
+        const after = {};
+        before[index] = config?.sliders[index]?.targets ?? [];
+        after[index] = before[index].filter(target => target.toLowerCase() !== "deej.brightness").concat([app.target]);
+
+        // two knobs for the same app would just fight each other
+        const previous = sliderOf(app.target);
+        if (previous === index)
+            return;
+        if (previous !== -1) {
+            before[previous] = config.sliders[previous].targets;
+            after[previous] = before[previous].filter(target => !sameTarget(target, app.target));
+        }
+
+        const label = sliderLabel(index);
+        setMapping(after);
+        message = app.name + " is now on " + label;
+        undoMapping = before;
+        messageTimer.restart();
+    }
+
+    function undo() {
+        setMapping(undoMapping);
+        message = "";
+        undoMapping = null;
+    }
+
+    function setMapping(mapping) {
+        socket.send({
+            "type": "set",
+            "settings": {
+                "slider_mapping": mapping
+            }
+        });
+    }
+
     onTopicsChanged: watch()
+
+    Timer {
+        id: messageTimer
+        interval: 6000
+        onTriggered: {
+            root.message = "";
+            root.undoMapping = null;
+        }
+    }
 
     layerNamespacePlugin: "deej"
     horizontalBarPill: knobPill
@@ -173,6 +261,16 @@ PluginComponent {
                 case "apps":
                     root.apps = message;
                     break;
+                case "levels":
+                    root.levels = message;
+                    break;
+                case "result":
+                    if (message.error) {
+                        root.message = "Not saved: " + message.error;
+                        root.undoMapping = null;
+                        messageTimer.restart();
+                    }
+                    break;
                 }
             }
         }
@@ -188,13 +286,44 @@ PluginComponent {
             detailsText: root.status
 
             headerActions: Component {
-                DActionButton {
-                    iconName: "settings"
-                    tooltipText: "Settings"
-                    onClicked: {
-                        Quickshell.execDetached(["deej-gui"]);
-                        if (popout.closePopout)
-                            popout.closePopout();
+                Row {
+                    spacing: Theme.spacingM
+
+                    StyledText {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, 220)
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideRight
+                        wrapMode: Text.NoWrap
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        text: root.message
+                    }
+
+                    StyledText {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: root.undoMapping !== null
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
+                        color: Theme.primary
+                        text: "Undo"
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.spacingS
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.undo()
+                        }
+                    }
+
+                    DActionButton {
+                        iconName: "settings"
+                        tooltipText: "Settings"
+                        onClicked: {
+                            Quickshell.execDetached(["deej-gui"]);
+                            if (popout.closePopout)
+                                popout.closePopout();
+                        }
                     }
                 }
             }
@@ -205,9 +334,14 @@ PluginComponent {
                 count: root.positions?.raw.length ?? 0
                 raw: root.positions?.raw ?? []
                 values: root.positions?.values ?? []
+                levels: root.levels?.levels ?? []
+                actualOf: root.actualValue
                 colorOf: index => root.config?.sliders[index]?.color || "#f1eee6"
                 labelOf: root.sliderLabel
                 appsOf: root.sliderApps
+                assignable: root.assignableApps
+                sliderOf: root.sliderOf
+                onAssigned: (index, app) => root.assign(index, app)
             }
         }
     }
@@ -221,7 +355,16 @@ PluginComponent {
         property int count: 0
         property var raw: []
         property var values: []
+        property var levels: []
 
+        signal assigned(int index, var app)
+
+        // the knob that an app is being picked for
+        property int picking: -1
+
+        property var actualOf: index => -1
+        property var assignable: () => []
+        property var sliderOf: target => -1
         property var colorOf: index => "white"
         property var labelOf: index => ""
         property var appsOf: index => ""
@@ -230,7 +373,11 @@ PluginComponent {
         readonly property real sweep: 300
 
         readonly property real cellWidth: (width - 2 * Theme.spacingM) / 3
-        readonly property real dialSize: 68
+        readonly property real dialSize: 82
+
+        // the sound meter around each knob
+        readonly property int meterSegments: 30
+
         readonly property real labelHeight: Math.round(Theme.fontSizeMedium * 1.4)
         readonly property real appsHeight: Math.round(Theme.fontSizeSmall * 1.4)
         readonly property real cellHeight: dialSize + Theme.spacingXS + labelHeight + appsHeight
@@ -278,6 +425,30 @@ PluginComponent {
                 readonly property int rowLength: Math.min(3, view.count - row * 3)
                 readonly property real fraction: (view.raw[index] ?? 0) / 1023
                 readonly property real angle: view.sweep * (fraction - 0.5)
+                readonly property real actual: view.actualOf(index)
+
+                // meters rise immediately and fall slowly, like on a mixer
+                readonly property real level: view.active ? view.levels[index] ?? 0 : 0
+                property real shownLevel: 0
+                readonly property int litSegments: Math.ceil(shownLevel * view.meterSegments)
+
+                onLevelChanged: {
+                    if (level >= shownLevel) {
+                        fall.stop();
+                        shownLevel = level;
+                    } else {
+                        fall.from = shownLevel;
+                        fall.to = level;
+                        fall.duration = (shownLevel - level) * 800;
+                        fall.restart();
+                    }
+                }
+
+                NumberAnimation {
+                    id: fall
+                    target: knob
+                    property: "shownLevel"
+                }
 
                 x: (view.width - rowLength * view.cellWidth) / 2 + (index % 3) * view.cellWidth
                 y: view.contentTop + row * (view.cellHeight + view.rowSpacing)
@@ -302,8 +473,8 @@ PluginComponent {
                             capStyle: ShapePath.RoundCap
 
                             PathAngleArc {
-                                centerX: 34
-                                centerY: 34
+                                centerX: view.dialSize / 2
+                                centerY: view.dialSize / 2
                                 radiusX: 31
                                 radiusY: 31
                                 startAngle: -90 - view.sweep / 2
@@ -318,8 +489,8 @@ PluginComponent {
                             capStyle: ShapePath.RoundCap
 
                             PathAngleArc {
-                                centerX: 34
-                                centerY: 34
+                                centerX: view.dialSize / 2
+                                centerY: view.dialSize / 2
                                 radiusX: 31
                                 radiusY: 31
                                 startAngle: -90 - view.sweep / 2
@@ -336,6 +507,55 @@ PluginComponent {
                         color: "#1c1d1d"
                         border.width: 2
                         border.color: "#3b3d3d"
+                    }
+
+                    Repeater {
+                        model: view.meterSegments
+
+                        Item {
+                            id: segment
+
+                            required property int index
+
+                            readonly property real position: (index + 1) / view.meterSegments
+
+                            anchors.centerIn: parent
+                            rotation: view.sweep * ((index + 0.5) / view.meterSegments - 0.5)
+
+                            Rectangle {
+                                x: -width / 2
+                                y: -view.dialSize / 2
+                                width: 4.6
+                                height: 4
+                                radius: 1
+                                antialiasing: true
+                                color: {
+                                    if (segment.index >= knob.litSegments)
+                                        return Theme.withAlpha(Theme.surfaceText, 0.1);
+                                    if (segment.position <= 0.701)
+                                        return "#43c275";
+                                    return segment.position <= 0.901 ? "#f0c03a" : "#ef5350";
+                                }
+                            }
+                        }
+                    }
+
+                    // where the volume actually is, if the knob is somewhere else
+                    Item {
+                        anchors.centerIn: parent
+                        rotation: view.sweep * (knob.actual - 0.5)
+                        visible: view.active && knob.actual >= 0 && Math.abs(knob.actual - (view.values[knob.index] ?? 0)) > 0.03
+
+                        Rectangle {
+                            x: -width / 2
+                            y: -31 - height / 2
+                            width: 9
+                            height: 9
+                            radius: 4.5
+                            color: Theme.surfaceText
+                            border.width: 2
+                            border.color: Theme.primary
+                        }
                     }
 
                     // the cap: a drop that points outwards
@@ -386,10 +606,17 @@ PluginComponent {
                     font.weight: Font.Medium
                     color: Theme.surfaceText
                     text: {
-                        const value = view.values[knob.index];
+                        const value = knob.actual >= 0 ? knob.actual : view.values[knob.index];
                         const name = view.labelOf(knob.index);
                         return view.active && value !== undefined ? name + " " + Math.round(value * 100) + "%" : name;
                     }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.RightButton
+                    enabled: view.active
+                    onClicked: view.picking = knob.index
                 }
 
                 StyledText {
@@ -404,6 +631,123 @@ PluginComponent {
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     text: view.active ? view.appsOf(knob.index) : ""
+                }
+            }
+        }
+
+        // picking an app for a knob
+        Rectangle {
+            anchors.fill: parent
+            radius: view.radius
+            color: view.color
+            visible: view.picking !== -1
+
+            // nothing below should react
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                onClicked: view.picking = -1
+            }
+
+            StyledText {
+                id: pickerTitle
+
+                anchors.left: parent.left
+                anchors.right: closePicker.left
+                anchors.leftMargin: Theme.spacingM
+                height: 40
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                wrapMode: Text.NoWrap
+                font.pixelSize: Theme.fontSizeMedium
+                font.weight: Font.Medium
+                color: Theme.surfaceText
+                text: view.picking === -1 ? "" : "Put on " + view.labelOf(view.picking)
+            }
+
+            DActionButton {
+                id: closePicker
+
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.spacingXS
+                anchors.verticalCenter: pickerTitle.verticalCenter
+                iconName: "close"
+                onClicked: view.picking = -1
+            }
+
+            StyledText {
+                anchors.centerIn: parent
+                visible: picker.count === 0
+                text: "Nothing is playing"
+                color: Theme.surfaceVariantText
+            }
+
+            ListView {
+                id: picker
+
+                anchors.fill: parent
+                anchors.topMargin: pickerTitle.height
+                anchors.leftMargin: Theme.spacingS
+                anchors.rightMargin: Theme.spacingS
+                anchors.bottomMargin: Theme.spacingS
+                clip: true
+                spacing: 2
+                model: view.picking === -1 ? [] : view.assignable()
+
+                delegate: Rectangle {
+                    id: row
+
+                    required property var modelData
+
+                    readonly property int current: view.sliderOf(modelData.app.target)
+                    readonly property bool alreadyHere: current === view.picking
+
+                    width: picker.width
+                    height: 40
+                    radius: Theme.cornerRadius
+                    color: rowArea.containsMouse && !alreadyHere ? Theme.withAlpha(Theme.primary, 0.15) : "transparent"
+                    opacity: alreadyHere ? 0.5 : 1
+
+                    StyledText {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.spacingS
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width * 0.5
+                        elide: Text.ElideRight
+                        wrapMode: Text.NoWrap
+                        font.pixelSize: Theme.fontSizeMedium
+                        color: Theme.surfaceText
+                        text: row.modelData.app.name
+                    }
+
+                    StyledText {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.spacingS
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        text: {
+                            const notes = row.modelData.focused ? ["Focused"] : [];
+                            if (row.alreadyHere)
+                                notes.push("already here");
+                            else if (row.current !== -1)
+                                notes.push("now on " + view.labelOf(row.current));
+                            return notes.join(", ");
+                        }
+                    }
+
+                    MouseArea {
+                        id: rowArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: !row.alreadyHere
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            view.assigned(view.picking, row.modelData.app);
+                            view.picking = -1;
+                        }
+                    }
                 }
             }
         }

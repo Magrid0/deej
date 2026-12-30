@@ -46,7 +46,9 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 | `deej.go` | Creates, starts and stops everything |
 | `config.go`, `slider_map.go` | Config loading, file watching, slider to target mapping |
 | `config_save.go` | Changes settings in the config file while keeping everything else in it |
+| `brightness.go` | `deej.brightness`, through `ddcutil` |
 | `control.go` | Socket for the UIs: live state, changing settings |
+| `levels_linux.go` | Measures how loud apps are, for the UIs |
 | `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
 | `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
 | `serial_open_linux.go`, `serial_open_other.go` | Opens the port |
@@ -55,7 +57,7 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 | `util/util_linux.go` | niri IPC for `deej.current`, process names |
 | `*_windows.go`, `tray.go` | Upstream's Windows and tray support. Not tested in this fork |
 | `gui/deej-gui`, `gui/deej_gui/` | Settings window: `client.py` (socket), `board.py` (drawing), `targets.py` (names, icons), `window.py` |
-| `gui/dms-plugin/` | DankMaterialShell bar widget, view-only |
+| `gui/dms-plugin/` | DankMaterialShell bar widget. Right-clicking a knob assigns an app, everything else is view-only |
 
 ## How it works, and why
 
@@ -81,6 +83,8 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   volumes get checked for another 2 seconds (`sessionSettleTime`), also if the session was there already when the slider
   moved, because it could be brand new. After that, deej leaves the volume alone until the slider moves, so it doesn't
   fight with other volume controls.
+- New streams start with the last volume that deej has set for their app (`targetVolumes`), whether that was by its own slider or
+  by `deej.current`. PipeWire remembers volumes by stream name, so e.g. Discord's pings would be at 100% during a quiet call.
 - PulseAudio events trigger refreshes, except those about volume changes: deej causes these itself. When the connection is
   lost, refreshing reconnects, and gets retried every second. Refreshing on slider moves (every 45 s, or if a target isn't
   found) is mostly there for Windows, which has no events.
@@ -102,7 +106,16 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   `wine64-preloader`. The link between them is `SteamAppId` in the environment of the process that owns the stream, so
   sessions also go by `steam_app_<id>` (see `SteamWindowNames`). Such names work in the config, too. Plain Wine doesn't
   need this, since it calls windows like their `.exe`.
-- `deej.current` ignores `Initial` slider events (startup, config reload), as these don't come from someone moving a slider.
+- Popups (bars, launchers) take niri's focus without being windows, so `FocusedWindow` is empty while deej's own widget is
+  open. The active window of the focused workspace is used then.
+- Special targets that can be anywhere (`movesGradually`: `deej.current` and `deej.brightness`) change from their actual value
+  instead of jumping to the slider's position (`moveGradually`). Both meet at the end of the slider at the latest, and behave
+  like any other target from then on. This needs no tracking of focus changes.
+- `deej.brightness` controls all monitors that support DDC/CI. `ddcutil` takes ~0.1 s per command, so it has its own goroutine,
+  and slider moves are combined in the meantime. The brightness is read again before the first move after a while. Tests must
+  use a fake `ddcutil` and never the real monitor.
+- `deej.current` and `deej.brightness` ignore `Initial` slider events (startup, config reload), as these don't come
+  from someone moving a slider.
 - `$NIRI_SOCKET` is just the first socket to be tried, since the service can start before niri and outlive it.
 
 ### Config
@@ -130,7 +143,8 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to UI | `board` | `connected`, `port`, `problem`, available `ports`, deej's `version` |
 | to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
-| to UI | `apps` | `apps` that are playing, and `targets`: which apps each configured target refers to now |
+| to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
+| to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to 0 dB |
 
 ```sh
 # needs socat
@@ -139,9 +153,13 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 
 - Each client has at most one unsent message per topic, and newer ones replace it. A stuck UI never blocks deej.
 - Session state still belongs to `sessionMap.run`. The control server asks it for a description 10 times per second, but
-  only while someone watches `apps`.
+  only while someone watches `apps` or `levels`.
 - `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
   (`wine64-preloader`, `electron`).
+
+- Levels are measured by recording each app at 25 Hz with peak detection, after its volume and mute. This happens on a separate
+  connection that's only open while someone watches `levels`. Microphones are left out, since recording one turns on the
+  desktop's microphone indicator. The recordings are called "monitor" so that DankMaterialShell ignores them.
 
 ### Window and widget
 
@@ -149,6 +167,9 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
   `FIVE_KNOBS`; other numbers of sliders get plain rows. A full turn is assumed to be 300 degrees.
 - The window saves every change immediately and offers to undo it. Adding an app that's on another knob moves it, since two
   knobs for the same app would fight each other.
+- The outer ring is the sound meter, the inner one the knob's position. The dot on it marks the actual volume or brightness if
+  that's somewhere else.
+- Volume and brightness replace each other on a knob, since they make no sense together.
 - The widget only watches `board` until its popup opens.
 - After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. Keep
   everything in `DeejWidget.qml` for this to work, since a running shell doesn't notice added or changed files next to it.
@@ -167,7 +188,7 @@ Normally changed with the window (`deej-gui`). In the file:
 
 ```yaml
 slider_mapping:       # numbers start at 0
-  0: master           # or mic, deej.current, deej.unmapped
+  0: master           # or mic, deej.current, deej.unmapped, deej.brightness
   1: [firefox, mpv]   # a group: every app in it gets the same volume
   2:
     - discord
@@ -232,7 +253,8 @@ Not about deej's code, but related to it. Last checked on 2026-12-30; verify bef
 
 - Board: Arduino Nano clone (ATmega328P) with a CH340 (`1a86:7523`), 5 sliders, upstream's unmodified firmware. There's
   no reason to flash it.
-- Sliders: `master`, `firefox`, `deej.current`, `discord`, `[spotify, tauon]`.
+- Monitors: LG ULTRAGEAR (DP-3, supports DDC/CI) and HP S2031 (HDMI-A-1, doesn't).
+- Sliders: `deej.brightness`, `firefox`, `deej.current`, `discord`, `[spotify, tauon]`.
 - Outputs: Pebble V3 speakers (default), and KZ Castor IEMs on a Corsair VOID ELITE USB adapter (`1b1c:0a53`), which
   WirePlumber renames to "KZ Castor Pro".
 

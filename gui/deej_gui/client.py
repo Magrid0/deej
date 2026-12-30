@@ -6,7 +6,13 @@ import os
 from gi.repository import Gio, GLib, GObject
 
 TOPICS = ["board", "config", "positions", "apps"]
+
+# measuring these takes some work, so they're only used while someone can see them
+LIVE_TOPICS = ["levels"]
 RECONNECT_SECONDS = 1
+
+# deej changes these from where they are, instead of making them jump to the slider's position
+GRADUAL_TARGETS = ("deej.current", "deej.brightness")
 
 
 class Client(GObject.Object):
@@ -22,6 +28,7 @@ class Client(GObject.Object):
         self.path = os.path.join(GLib.get_user_runtime_dir(), "deej.sock")
         self.connection = None
         self.latest = {}
+        self._live = True
         self._callbacks = {}
         self._last_id = 0
         self._connect()
@@ -44,7 +51,7 @@ class Client(GObject.Object):
 
         self._input = Gio.DataInputStream.new(self.connection.get_input_stream())
         self._read_line()
-        self._send({"type": "watch", "topics": TOPICS})
+        self._watch()
 
     def _disconnected(self):
         was_connected = self.connected
@@ -96,6 +103,14 @@ class Client(GObject.Object):
         except GLib.Error:
             pass  # reading fails as well, and takes care of it
 
+    def _watch(self):
+        self._send({"type": "watch", "topics": TOPICS + (LIVE_TOPICS if self._live else [])})
+
+    def set_live(self, live):
+        self._live = live
+        if self.connection:
+            self._watch()
+
     def set(self, settings, callback):
         """Changes settings, and calls back with an error message (empty if it worked)."""
         if not self.connected:
@@ -129,6 +144,17 @@ class Client(GObject.Object):
         if positions is None or index >= len(positions["raw"]):
             return None
         return positions["raw"][index], positions["values"][index]
+
+    def actual_value(self, index):
+        """The actual volume or brightness, for sliders where that can be different from their position."""
+        for target in self.slider(index)["targets"]:
+            if target.lower() in GRADUAL_TARGETS and self.target_apps(target):
+                return self.target_apps(target)[0]["volume"]
+        return None
+
+    @property
+    def levels(self):
+        return self.latest.get("levels", {}).get("levels", [])
 
     def target_apps(self, target):
         return self.latest.get("apps", {}).get("targets", {}).get(target, [])

@@ -7,8 +7,11 @@ SPECIAL_TARGETS = {
     "master": ("Everything", "Master", "The volume of your current output", "audio-speakers-symbolic"),
     "deej.current": ("Focused window", "Current", "Whichever app you're using", "focus-windows-symbolic"),
     "deej.unmapped": ("All other apps", "Others", "Apps that no knob controls", "view-more-symbolic"),
+    "deej.brightness": ("Monitor brightness", "Brightness", "Your screen instead of a volume", "display-brightness-symbolic"),
     "mic": ("Microphone", "Mic", "Your current input", "audio-input-microphone-symbolic"),
 }
+
+BRIGHTNESS = "deej.brightness"
 
 FALLBACK_ICON = "application-x-executable-symbolic"
 

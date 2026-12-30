@@ -11,7 +11,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from .board import DEFAULT_CAP_COLOR, Board  # noqa: E402
 from .client import Client  # noqa: E402
-from .targets import SPECIAL_TARGETS, normalize, slider_label, target_icon, target_name  # noqa: E402
+from .targets import BRIGHTNESS, SPECIAL_TARGETS, normalize, slider_label, target_icon, target_name  # noqa: E402
 
 APP_ID = "io.github.magrid0.deej"
 
@@ -63,8 +63,8 @@ class AddDialog(Adw.Dialog):
         header = Adw.HeaderBar(title_widget=self.search)
 
         self.playing = RowGroup(title="Playing now")
-        self.special = RowGroup(title="Not just one app")
-        self.other = RowGroup(title="Something else")
+        self.special = RowGroup(title="Other things to control")
+        self.other = RowGroup(title="By name")
 
         page = Adw.PreferencesPage()
         for group in (self.playing, self.other, self.special):
@@ -255,6 +255,7 @@ class Window(Adw.ApplicationWindow):
         self.add_breakpoint(narrow)
 
         self.client.connect("changed", self._on_changed)
+        self.connect("notify::suspended", lambda *_: self.client.set_live(not self.is_suspended()))
         self.update()
 
     def _padded(self, child):
@@ -314,7 +315,10 @@ class Window(Adw.ApplicationWindow):
             self.update_board()
             self.update_reading()
         elif topic == "apps":
+            self.update_board()
             self.update_targets()
+        elif topic == "levels":
+            self.board.set_levels(self.client.levels)
         else:
             self.update()
 
@@ -359,7 +363,15 @@ class Window(Adw.ApplicationWindow):
         for index in range(self.client.slider_count):
             slider = self.client.slider(index)
             raw, volume = self.client.position(index) or (None, None)
-            knobs.append({"label": slider_label(slider, index), "color": slider["color"], "raw": raw, "volume": volume})
+            knobs.append(
+                {
+                    "label": slider_label(slider, index),
+                    "color": slider["color"],
+                    "raw": raw,
+                    "volume": volume,
+                    "actual": self.client.actual_value(index),
+                }
+            )
 
         self.board.set_knobs(knobs, self.client.board_connected)
 
@@ -411,9 +423,11 @@ class Window(Adw.ApplicationWindow):
         return row
 
     def _target_status(self, target, apps):
-        if target.lower() in ("deej.current", "deej.unmapped"):
+        if target.lower() in ("deej.current", "deej.unmapped", BRIGHTNESS):
             if apps:
                 return ", ".join(f"{app['name']} at {percentage(app['volume'])}" for app in apps)
+            if target.lower() == BRIGHTNESS:
+                return "No monitor can be controlled, or ddcutil isn't installed"
             return "The focused window isn't playing anything" if target.lower() == "deej.current" else "Nothing is playing"
         if not apps:
             return "Not available" if target.lower() in SPECIAL_TARGETS else "Not playing anything"
@@ -449,7 +463,9 @@ class Window(Adw.ApplicationWindow):
 
     def add_target(self, slider, target, previous_slider):
         before = {slider: self.client.slider(slider)["targets"]}
-        after = {slider: before[slider] + [target]}
+
+        # a volume and the brightness make no sense on the same knob, so they replace each other
+        after = {slider: [other for other in before[slider] if BRIGHTNESS not in (other.lower(), target)] + [target]}
 
         # two knobs for the same app would just fight each other
         if previous_slider is not None:

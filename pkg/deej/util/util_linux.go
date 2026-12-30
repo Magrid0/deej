@@ -15,17 +15,21 @@ import (
 
 const niriRequestTimeout = 500 * time.Millisecond
 
-type niriFocusedWindow struct {
+type niriWindow struct {
+	ID    uint64 `json:"id"`
 	AppID string `json:"app_id"`
 	PID   *int   `json:"pid"`
 	Title string `json:"title"`
 }
 
+type niriWorkspace struct {
+	IsFocused      bool    `json:"is_focused"`
+	ActiveWindowID *uint64 `json:"active_window_id"`
+}
+
 type niriReply struct {
-	Ok *struct {
-		FocusedWindow *niriFocusedWindow `json:"FocusedWindow"`
-	} `json:"Ok"`
-	Err *string `json:"Err"`
+	Ok  map[string]json.RawMessage `json:"Ok"`
+	Err *string                    `json:"Err"`
 }
 
 // getCurrentWindowNames queries niri's IPC for the focused window. Its app_id
@@ -104,40 +108,80 @@ func ProcessNames(pid int) []string {
 	return uniqueNonEmpty(names)
 }
 
-func getNiriFocusedWindow() (*niriFocusedWindow, error) {
+// getNiriFocusedWindow returns nil if there's no window
+func getNiriFocusedWindow() (*niriWindow, error) {
+	var focused *niriWindow
+	if err := niriRequest("FocusedWindow", &focused); err != nil || focused != nil {
+		return focused, err
+	}
+
+	// launchers, the popups of bars etc. take the focus without being windows. the
+	// window that's going to get it back is the one that users would call focused
+	var workspaces []niriWorkspace
+	if err := niriRequest("Workspaces", &workspaces); err != nil {
+		return nil, err
+	}
+
+	for _, workspace := range workspaces {
+		if !workspace.IsFocused || workspace.ActiveWindowID == nil {
+			continue
+		}
+
+		var windows []niriWindow
+		if err := niriRequest("Windows", &windows); err != nil {
+			return nil, err
+		}
+
+		for _, window := range windows {
+			if window.ID == *workspace.ActiveWindowID {
+				return &window, nil
+			}
+		}
+	}
+
+	return nil, nil
+}
+
+// niriRequest sends a request without parameters. Its reply has the same name
+func niriRequest(name string, result interface{}) error {
 	conn, err := connectToNiri()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer conn.Close()
 
 	if err := conn.SetDeadline(time.Now().Add(niriRequestTimeout)); err != nil {
-		return nil, fmt.Errorf("set niri IPC deadline: %w", err)
+		return fmt.Errorf("set niri IPC deadline: %w", err)
 	}
 
-	if _, err := conn.Write([]byte("\"FocusedWindow\"\n")); err != nil {
-		return nil, fmt.Errorf("write niri IPC request: %w", err)
+	if _, err := conn.Write([]byte("\"" + name + "\"\n")); err != nil {
+		return fmt.Errorf("write niri IPC request: %w", err)
 	}
 
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil {
-		return nil, fmt.Errorf("read niri IPC reply: %w", err)
+		return fmt.Errorf("read niri IPC reply: %w", err)
 	}
 
 	var reply niriReply
 	if err := json.Unmarshal(line, &reply); err != nil {
-		return nil, fmt.Errorf("parse niri IPC reply: %w", err)
+		return fmt.Errorf("parse niri IPC reply: %w", err)
 	}
 
 	if reply.Err != nil {
-		return nil, fmt.Errorf("niri IPC error: %s", *reply.Err)
+		return fmt.Errorf("niri IPC error: %s", *reply.Err)
 	}
 
-	if reply.Ok == nil {
-		return nil, fmt.Errorf("unexpected niri IPC reply: %s", strings.TrimSpace(string(line)))
+	content, ok := reply.Ok[name]
+	if !ok {
+		return fmt.Errorf("unexpected niri IPC reply: %s", strings.TrimSpace(string(line)))
 	}
 
-	return reply.Ok.FocusedWindow, nil
+	if err := json.Unmarshal(content, result); err != nil {
+		return fmt.Errorf("parse niri IPC reply: %w", err)
+	}
+
+	return nil
 }
 
 // connectToNiri connects to the first niri socket that works. $NIRI_SOCKET can't

@@ -11,6 +11,7 @@ makedepends=('git' 'go')
 optdepends=(
     'pipewire-pulse: PulseAudio-compatible server (recommended)'
     'pulseaudio: alternative PulseAudio server'
+    'ddcutil: controlling the brightness of external monitors'
     'gtk4: settings window'
     'libadwaita: settings window'
     'python-gobject: settings window'

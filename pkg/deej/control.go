@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -40,6 +41,9 @@ type controlServer struct {
 
 	board     boardMessage
 	positions positionsMessage
+
+	// what to measure for each slider
+	levelSources map[int][]levelSource
 }
 
 type controlClient struct {
@@ -60,9 +64,15 @@ const (
 	topicConfig    = "config"
 	topicPositions = "positions"
 	topicApps      = "apps"
+	topicLevels    = "levels"
 
 	// only while someone's watching
-	appsUpdateInterval = 100 * time.Millisecond
+	appsUpdateInterval   = 100 * time.Millisecond
+	levelsUpdateInterval = 50 * time.Millisecond
+	levelsRetryInterval  = time.Second
+
+	// the quietest sound that a level shows. with an app's volume at 30%, even loud music is only at about -35 dB
+	minLevelDecibels = -60
 
 	controlWriteTimeout = 5 * time.Second
 	maxControlReplies   = 32
@@ -111,6 +121,16 @@ type appsMessage struct {
 
 	// what each target from the config refers to at the moment
 	Targets map[string][]appInfo `json:"targets"`
+
+	// what's playing in the focused window
+	Focused []appInfo `json:"focused"`
+}
+
+type levelsMessage struct {
+	Type string `json:"type"`
+
+	// by slider: how loud everything on it is, from 0 to 1 on a decibel scale
+	Levels []float32 `json:"levels"`
 }
 
 type appInfo struct {
@@ -179,6 +199,7 @@ func (c *controlServer) start() {
 
 	go c.accept()
 	go c.requestAppUpdates()
+	go c.measureLevels()
 
 	c.logger.Debugw("Listening for clients", "path", path)
 }
@@ -429,7 +450,7 @@ func (c *controlServer) configChanged() {
 	c.publish(topicConfig, message)
 }
 
-func (c *controlServer) setApps(message appsMessage) {
+func (c *controlServer) setApps(message appsMessage, levelSources map[int][]levelSource) {
 	if c == nil {
 		return
 	}
@@ -437,6 +458,7 @@ func (c *controlServer) setApps(message appsMessage) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	c.levelSources = levelSources
 	c.publish(topicApps, message)
 }
 
@@ -453,7 +475,7 @@ func (c *controlServer) requestAppUpdates() {
 			return
 		case <-ticker.C:
 			c.lock.Lock()
-			watched := c.isWatched(topicApps)
+			watched := c.isWatched(topicApps) || c.isWatched(topicLevels)
 			c.lock.Unlock()
 
 			if watched {
@@ -463,8 +485,101 @@ func (c *controlServer) requestAppUpdates() {
 	}
 }
 
+// measureLevels reports how loud each slider's apps are while someone's watching that
+func (c *controlServer) measureLevels() {
+	ticker := time.NewTicker(levelsUpdateInterval)
+	defer ticker.Stop()
+
+	var meter *levelMeter
+	var lastAttempt time.Time
+
+	stopMeter := func() {
+		if meter != nil {
+			meter.close()
+			meter = nil
+		}
+	}
+	defer stopMeter()
+
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-ticker.C:
+		}
+
+		c.lock.Lock()
+		watched := c.isWatched(topicLevels)
+		sliderSources := c.levelSources
+		sliderCount := len(c.positions.Raw)
+		c.lock.Unlock()
+
+		if !watched {
+			stopMeter()
+			continue
+		}
+
+		if meter == nil {
+			if time.Since(lastAttempt) < levelsRetryInterval {
+				continue
+			}
+			lastAttempt = time.Now()
+
+			var err error
+			if meter, err = newLevelMeter(c.logger); err != nil {
+				c.logger.Debugw("Failed to start measuring levels", "error", err)
+				meter = nil
+				continue
+			}
+		}
+
+		sources := map[levelSource]bool{}
+		for _, list := range sliderSources {
+			for _, source := range list {
+				sources[source] = true
+			}
+		}
+
+		if err := meter.watch(sources); err != nil {
+			c.logger.Debugw("Failed to measure levels", "error", err)
+			stopMeter()
+			continue
+		}
+
+		// several sliders can have the same source, but reading its peak resets it
+		peaks := map[levelSource]float32{}
+		for source := range sources {
+			peaks[source] = meter.peak(source)
+		}
+
+		message := levelsMessage{Type: topicLevels, Levels: make([]float32, sliderCount)}
+		for slider := range message.Levels {
+			for _, source := range sliderSources[slider] {
+				if level := toDecibelScale(peaks[source]); level > message.Levels[slider] {
+					message.Levels[slider] = level
+				}
+			}
+		}
+
+		c.lock.Lock()
+		c.publish(topicLevels, message)
+		c.lock.Unlock()
+	}
+}
+
+// toDecibelScale turns an amplitude into a level from 0 to 1 that resembles how loud it sounds
+func toDecibelScale(amplitude float32) float32 {
+	if amplitude <= 0 {
+		return 0
+	}
+
+	level := 1 - 20*math.Log10(float64(amplitude))/minLevelDecibels
+
+	return float32(math.Round(math.Max(0, math.Min(1, level))*100) / 100)
+}
+
 // describe lists what's playing, and what the targets from the config refer to
-func (m *sessionMap) describe() appsMessage {
+func (m *sessionMap) describe() (appsMessage, map[int][]levelSource) {
 	message := appsMessage{
 		Type:    topicApps,
 		Apps:    []appInfo{},
@@ -481,13 +596,31 @@ func (m *sessionMap) describe() appsMessage {
 	}
 	message.Apps = describeSessions(allSessions)
 
+	message.Focused = describeSessions(m.sessionsForTarget(specialTargetTransformPrefix + specialTargetCurrentWindow))
+
+	levelSources := map[int][]levelSource{}
+
 	m.deej.config.sliderMapping().iterate(func(sliderIdx int, targets []string) {
 		for _, target := range targets {
-			message.Targets[target] = describeSessions(m.sessionsForTarget(target))
+			if isSpecialTarget(target, specialTargetBrightness) {
+				message.Targets[target] = m.brightness.describe()
+				continue
+			}
+
+			sessions := m.sessionsForTarget(target)
+			message.Targets[target] = describeSessions(sessions)
+
+			for _, session := range sessions {
+				if provider, ok := session.(levelSourceProvider); ok {
+					if source, ok := provider.LevelSource(); ok {
+						levelSources[sliderIdx] = append(levelSources[sliderIdx], source)
+					}
+				}
+			}
 		}
 	})
 
-	return message
+	return message, levelSources
 }
 
 func describeSessions(sessions []Session) []appInfo {

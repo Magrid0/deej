@@ -1,0 +1,286 @@
+package deej
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+// brightnessControl changes the brightness of external monitors with ddcutil.
+// That takes about 0.1 s each time, so it happens in its own goroutine. Slider
+// moves that arrive in the meantime are combined.
+type brightnessControl struct {
+	logger *zap.SugaredLogger
+	run    func(args ...string) (string, error)
+	wake   chan struct{}
+	stop   chan struct{}
+
+	lock     sync.Mutex
+	monitors []monitor
+
+	// what's left to do
+	refresh  bool
+	turned   bool
+	from, to float32
+
+	lastTurn time.Time
+	lastRead time.Time // zero if the brightness has to be read before changing it
+
+	// only used by work
+	lastDetect time.Time
+	problem    string
+}
+
+type monitor struct {
+	name       string
+	bus        string
+	max        int
+	brightness float32 // 0 to 1
+}
+
+const (
+	ddcutilTimeout = 5 * time.Second
+
+	// the monitor itself and other programs can change the brightness, too
+	brightnessMaxAge = 5 * time.Second
+
+	// how often to look for monitors if there are none
+	monitorDetectInterval = 30 * time.Second
+)
+
+var (
+	ddcBusPattern        = regexp.MustCompile(`^\s+I2C bus:\s+/dev/i2c-(\d+)`)
+	ddcMonitorPattern    = regexp.MustCompile(`^\s+Monitor:\s+(.*)$`)
+	ddcBrightnessPattern = regexp.MustCompile(`(?m)^VCP 10 C (\d+) (\d+)`)
+)
+
+func newBrightnessControl(logger *zap.SugaredLogger) *brightnessControl {
+	return &brightnessControl{
+		logger: logger.Named("brightness"),
+		run:    runDDCUtil,
+		wake:   make(chan struct{}, 1),
+		stop:   make(chan struct{}),
+	}
+}
+
+func runDDCUtil(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), ddcutilTimeout)
+	defer cancel()
+
+	output, err := exec.CommandContext(ctx, "ddcutil", args...).Output()
+	if err != nil {
+		return "", fmt.Errorf("run ddcutil: %w", err)
+	}
+
+	return string(output), nil
+}
+
+// turn changes the brightness according to a slider that has moved between two positions
+func (b *brightnessControl) turn(from float32, to float32) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+
+	// after waiting for a while, start from the actual brightness
+	if time.Since(b.lastTurn) > brightnessMaxAge {
+		b.lastRead = time.Time{}
+	}
+	b.lastTurn = time.Now()
+
+	if !b.turned {
+		b.turned = true
+		b.from = from
+	}
+	b.to = to
+	b.notify()
+}
+
+// describe returns the monitors and their brightness as far as it's known, and
+// takes care of updating that
+func (b *brightnessControl) describe() []appInfo {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+
+	if time.Since(b.lastRead) > brightnessMaxAge {
+		b.refresh = true
+		b.notify()
+	}
+
+	monitors := []appInfo{}
+	for _, monitor := range b.monitors {
+		monitors = append(monitors, appInfo{
+			Name:   monitor.name,
+			Target: specialTargetTransformPrefix + specialTargetBrightness,
+			Volume: monitor.brightness,
+		})
+	}
+
+	return monitors
+}
+
+func (b *brightnessControl) notify() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *brightnessControl) work() {
+	for {
+		select {
+		case <-b.stop:
+			return
+		case <-b.wake:
+			b.update()
+		}
+	}
+}
+
+// update does what's been asked for. Only this changes the list of monitors, so
+// it can use that without the lock
+func (b *brightnessControl) update() {
+	b.lock.Lock()
+	needsRead := b.refresh || b.lastRead.IsZero()
+	b.refresh = false
+	b.lock.Unlock()
+
+	if needsRead {
+		b.read()
+	}
+
+	// after reading, since the slider can move on while that's happening
+	b.lock.Lock()
+	turned, from, to := b.turned, b.from, b.to
+	b.turned = false
+	b.lock.Unlock()
+
+	if !turned {
+		return
+	}
+
+	for i, monitor := range b.monitors {
+		brightness := moveGradually(monitor.brightness, from, to)
+		level := toLevel(brightness, monitor.max)
+
+		if level != toLevel(monitor.brightness, monitor.max) {
+			if _, err := b.run("setvcp", "10", strconv.Itoa(level), "--bus", monitor.bus, "--noverify"); err != nil {
+				b.report(fmt.Sprintf("set brightness of %s: %v", monitor.name, err))
+
+				// it might have been unplugged
+				b.lock.Lock()
+				b.monitors = nil
+				b.lastRead = time.Time{}
+				b.lastDetect = time.Time{}
+				b.lock.Unlock()
+				return
+			}
+		}
+
+		b.lock.Lock()
+		b.monitors[i].brightness = brightness
+		b.lastRead = time.Now()
+		b.lock.Unlock()
+	}
+}
+
+func toLevel(brightness float32, max int) int {
+	return int(brightness*float32(max) + 0.5)
+}
+
+// read gets the current brightness of all monitors, and looks for them first if necessary
+func (b *brightnessControl) read() {
+	monitors := append([]monitor{}, b.monitors...)
+
+	if len(monitors) == 0 {
+		if time.Since(b.lastDetect) < monitorDetectInterval {
+			return
+		}
+		b.lastDetect = time.Now()
+
+		output, err := b.run("detect", "--terse")
+		if err != nil {
+			b.report(err.Error())
+			return
+		}
+		monitors = parseMonitors(output)
+	}
+
+	available := []monitor{}
+	for _, monitor := range monitors {
+		output, err := b.run("getvcp", "10", "--bus", monitor.bus, "--terse")
+		if err != nil {
+			continue
+		}
+
+		match := ddcBrightnessPattern.FindStringSubmatch(output)
+		if match == nil {
+			continue
+		}
+
+		current, _ := strconv.Atoi(match[1])
+		monitor.max, _ = strconv.Atoi(match[2])
+		if monitor.max <= 0 {
+			continue
+		}
+
+		// what we've set is more precise than what the monitor stores
+		if toLevel(monitor.brightness, monitor.max) != current {
+			monitor.brightness = float32(current) / float32(monitor.max)
+		}
+		available = append(available, monitor)
+	}
+
+	if len(available) == 0 {
+		b.report("no monitor supports it")
+	} else {
+		b.report("")
+	}
+
+	b.lock.Lock()
+	b.monitors = available
+	b.lastRead = time.Now()
+	b.lock.Unlock()
+}
+
+// report logs problems, but every one of them only once
+func (b *brightnessControl) report(problem string) {
+	if problem != b.problem && problem != "" {
+		b.logger.Warnw("Can't control the brightness", "reason", problem)
+	}
+	b.problem = problem
+}
+
+func parseMonitors(output string) []monitor {
+	monitors := []monitor{}
+	valid := false
+
+	for _, line := range strings.Split(output, "\n") {
+
+		// this also lists monitors that can't be controlled, as "Invalid display"
+		if line != "" && line[0] != ' ' {
+			valid = strings.HasPrefix(line, "Display ")
+			continue
+		}
+		if !valid {
+			continue
+		}
+
+		if match := ddcBusPattern.FindStringSubmatch(line); match != nil {
+			monitors = append(monitors, monitor{name: "Monitor", bus: match[1]})
+		} else if match := ddcMonitorPattern.FindStringSubmatch(line); match != nil && len(monitors) > 0 {
+
+			// manufacturer:model:serial number
+			if parts := strings.Split(match[1], ":"); len(parts) > 1 && parts[1] != "" {
+				monitors[len(monitors)-1].name = parts[1]
+			}
+		}
+	}
+
+	return monitors
+}

@@ -44,6 +44,17 @@ type sessionDescriber interface {
 	Describe() (name string, target string)
 }
 
+// levelSource is something whose current sound level can be measured
+type levelSource struct {
+	index    uint32
+	isOutput bool // or else it's an app's stream
+}
+
+// levelSourceProvider is implemented by sessions that levelMeter can measure
+type levelSourceProvider interface {
+	LevelSource() (source levelSource, ok bool)
+}
+
 const (
 
 	// ideally these would share a common ground in baseSession
