@@ -522,6 +522,11 @@ func (c *controlServer) measureLevels() {
 
 		if !watched {
 			stopMeter()
+
+			// or else the next one to watch would start with an outdated level
+			c.lock.Lock()
+			delete(c.latest, topicLevels)
+			c.lock.Unlock()
 			continue
 		}
 

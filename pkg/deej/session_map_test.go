@@ -314,3 +314,23 @@ func TestSliderMapCanBeUsedWhileIterating(t *testing.T) {
 		t.Fatal("using the slider map while iterating over it blocks")
 	}
 }
+
+func TestGradualChangeIsNotRepeated(t *testing.T) {
+	working := &fakeSession{baseSession: baseSession{name: "a"}, volume: 0.8}
+	gone := &fakeSession{baseSession: baseSession{name: "b"}, stale: true}
+
+	m := newTestSessionMap(&fakeSessionFinder{}, nil)
+	m.unmappedSessions = []Session{gone, working, gone}
+
+	if found, err := m.adjustTargetVolumeGradually("deej.unmapped", 0.5, 0.25); !found || err != nil {
+		t.Errorf("got %v, %v, which causes another try", found, err)
+	}
+	if working.volume != 0.4 {
+		t.Errorf("got volume %v, want 0.4", working.volume)
+	}
+
+	m.unmappedSessions = []Session{gone}
+	if _, err := m.adjustTargetVolumeGradually("deej.unmapped", 0.5, 0.25); err == nil {
+		t.Error("expected an error if nothing could be adjusted")
+	}
+}

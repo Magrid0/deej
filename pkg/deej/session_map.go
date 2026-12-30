@@ -139,6 +139,9 @@ func (m *sessionMap) initialize() error {
 		return fmt.Errorf("get all sessions during init: %w", err)
 	}
 
+	// what's playing already isn't new, so its volume is left alone until the slider moves
+	m.addVolumesForNewStreams()
+
 	// subscribe before returning, so that nothing is missed
 	go m.brightness.work()
 	go m.run(m.deej.config.SubscribeToChanges(), m.deej.serial.SubscribeToSliderMoveEvents())
@@ -280,6 +283,9 @@ func (m *sessionMap) refreshSessions(force bool) {
 			m.logger.Warnw("Failed to re-acquire all audio sessions, will keep trying", "error", err)
 			m.lastRefreshError = err.Error()
 		}
+
+		// after a restart, the audio server uses the same numbers for different streams
+		m.knownStreams = nil
 
 		return
 	}
@@ -543,11 +549,14 @@ func (m *sessionMap) hasSettlingVolumes() bool {
 	return false
 }
 
-// adjustTargetVolumeGradually changes every session starting from its own volume
+// adjustTargetVolumeGradually changes every session starting from its own volume.
+// It only fails if that didn't work for any of them, since trying again would
+// change the others twice
 func (m *sessionMap) adjustTargetVolumeGradually(target string, from float32, to float32) (bool, error) {
 	sessions := m.sessionsForTarget(target)
 
 	var lastError error
+	adjusted := false
 
 	for _, session := range sessions {
 		volume := session.GetVolume()
@@ -560,7 +569,13 @@ func (m *sessionMap) adjustTargetVolumeGradually(target string, from float32, to
 		// even tiny changes count here, since they add up
 		if err := session.SetVolume(moveGradually(volume, from, to)); err != nil {
 			lastError = fmt.Errorf("adjust session %q: %w", session.Key(), err)
+			continue
 		}
+		adjusted = true
+	}
+
+	if adjusted {
+		return true, nil
 	}
 
 	return len(sessions) > 0, lastError
@@ -576,6 +591,8 @@ func moveGradually(volume float32, from float32, to float32) float32 {
 		return to
 	case to < from:
 		return volume * to / from
+	case to > from && volume >= 1:
+		return volume // apps can be above 100%, and the formula would make those quieter
 	case to > from:
 		return 1 - (1-volume)*(1-to)/(1-from)
 	}

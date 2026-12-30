@@ -18,7 +18,7 @@ webkit2gtk-4.0, which aren't all installed here.
 go vet -tags headless ./... && go test -tags headless -race ./...
 GOOS=windows go vet ./pkg/deej ./pkg/deej/cmd     # the shared code must keep compiling for Windows
 
-# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~61 s
+# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~70 s
 CGO_ENABLED=0 go build -buildvcs=false -tags headless -ldflags "-X main.buildType=local" -o deej-dev ./pkg/deej/cmd
 pkg/deej/scripts/linux/e2e-test.py ./deej-dev     # --keep keeps the logs, further arguments go to deej
 ```
@@ -114,7 +114,8 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   instead of jumping to the slider's position (`moveGradually`). Both meet at the end of the slider at the latest, and behave
   like any other target from then on. This needs no tracking of focus changes.
 - `deej.brightness` controls all monitors that support DDC/CI. `ddcutil` takes ~0.1 s per command, so it has its own goroutine,
-  and slider moves are combined in the meantime. The brightness is read again before the first move after a while. Tests must
+  and slider moves are combined in the meantime. The brightness is read again before the first move after a while,
+  and monitors are looked for again every 10 minutes (30 s if one is missing). Tests must
   use a fake `ddcutil` and never the real monitor.
 - `deej.current` and `deej.brightness` ignore `Initial` slider events (startup, config reload), as these don't come
   from someone moving a slider.
@@ -130,6 +131,8 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
 - Saving from the window edits the parsed YAML nodes of a freshly read file, so comments, unknown keys and manual changes
   survive. The encoder drops empty lines, which `restoreEmptyLines` puts back. The previous version is kept in
   `config.yaml.bak`. The change is applied by the same file watcher as manual edits, just without a notification.
+- The config is read as YAML 1.1 but written by a YAML 1.2 encoder, so words like `yes` and `on` need explicit quotes
+  (`ambiguousTextPattern`).
 - Only changes to settings that affect volumes make the sliders apply again (`behavior`), so renaming one is harmless.
 
 ### Control socket

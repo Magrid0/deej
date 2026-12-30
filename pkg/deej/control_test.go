@@ -4,6 +4,7 @@ import (
 	"io/ioutil"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,43 @@ func TestSavingSettingsKeepsTheRestOfTheConfig(t *testing.T) {
 
 	if string(updated) != want {
 		t.Errorf("got:\n%s\nwant:\n%s", updated, want)
+	}
+}
+
+func TestSavedTextIsReadTheSame(t *testing.T) {
+	names := map[int]string{0: "yes", 1: "On", 2: "y", 3: "007", 4: "1:30", 5: "null", 6: "~", 7: "a # b", 8: "7 Days: to Die", 9: "-.5", 10: "#1"}
+
+	directory, _ := os.Getwd()
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(directory)
+
+	mapping := map[int][]string{20: {"no", "2048"}}
+	for slider, name := range names {
+		mapping[slider] = []string{name}
+	}
+	content, err := updateConfig(nil, configSettings{SliderNames: names, SliderMapping: mapping})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ioutil.WriteFile(userConfigFilepath, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := NewConfig(zap.NewNop().Sugar(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Load(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(config.SliderNames, names) {
+		t.Errorf("got names %q, want %q", config.SliderNames, names)
+	}
+	if !reflect.DeepEqual(config.SliderMapping.m, mapping) {
+		t.Errorf("got targets %q, want %q", config.SliderMapping.m, mapping)
 	}
 }
 

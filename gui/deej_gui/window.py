@@ -87,6 +87,7 @@ class AddDialog(Adw.Dialog):
         self.search = Gtk.SearchEntry(placeholder_text="Search, or type an app's name", hexpand=True)
         self.search.connect("search-changed", lambda _entry: self.update())
         self.search.connect("activate", lambda _entry: self._pick_first())
+        self.search.connect("stop-search", lambda _entry: self.close())  # Escape
         header = Adw.HeaderBar(title_widget=self.search)
 
         self.playing = RowGroup(title="Playing now")

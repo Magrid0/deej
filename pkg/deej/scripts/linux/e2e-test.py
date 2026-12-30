@@ -4,7 +4,7 @@
 Runs a real deej binary against a private PipeWire instance (without access to
 actual audio devices), a fake board on a pseudoterminal, and a fake niri. It
 doesn't touch the user's audio, board, config or running deej, and takes about
-61 seconds.
+70 seconds.
 
 Usage: e2e-test.py [--keep] <deej binary> [deej arguments...]
 
@@ -299,9 +299,19 @@ noise_reduction: low
     pulse = start("pipewire-pulse", log="pulse")
     time.sleep(1.5)
 
+    earlier = play("tauon")
+    time.sleep(0.5)
     write_config(config)
     deej = start(*DEEJ, log="deej", cwd=DEEJ_DIR)
-    time.sleep(1.5)
+    time.sleep(3)
+    check("app that was playing before gets its slider's volume", lambda: app("tauon"), [0.5])
+    pactl("set-sink-input-volume", pactl("list", "short", "sink-inputs").split()[0], "90%")
+    other = play("other")
+    time.sleep(1)
+    check("its volume can be changed elsewhere", lambda: app("tauon"), [0.9])
+    for process in (earlier, other):
+        process.kill()
+        process.wait()
 
     add_sink("A")
     check("master is applied when an output appears after startup", lambda: sink("A"), 0.5)

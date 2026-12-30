@@ -26,6 +26,8 @@ func TestMoveGradually(t *testing.T) {
 		{0.6, 0, 0.5, 0.8},    // leaving both ends
 		{0.6, 1, 0.5, 0.3},    //
 		{0.6, 0.3, 0.3, 0.6},  // didn't move
+		{1.5, 0.5, 0.6, 1.5},  // above 100%, turning up must not make it quieter
+		{1.5, 0.5, 0.4, 1.2},  // but it can be turned down
 	} {
 		if got := moveGradually(test.volume, test.from, test.to); !near(got, test.want) {
 			t.Errorf("%+v: got %v", test, got)
@@ -142,4 +144,33 @@ func TestBrightnessIsLeftAloneOnStartup(t *testing.T) {
 	if brightness, _ := fake.state(); brightness != "10" {
 		t.Errorf("got brightness %s, want 10", brightness)
 	}
+}
+
+func TestMonitorComesBack(t *testing.T) {
+	broken := false
+	b := newBrightnessControl(zap.NewNop().Sugar())
+	b.run = func(args ...string) (string, error) {
+		if args[0] == "detect" {
+			return "Display 1\n   I2C bus:  /dev/i2c-1\nDisplay 2\n   I2C bus:  /dev/i2c-2\n", nil
+		}
+		if broken && strings.Contains(strings.Join(args, " "), "--bus 2") {
+			return "", errors.New("it's off")
+		}
+		return "VCP 10 C 50 100\n", nil
+	}
+
+	expect := func(want int) {
+		t.Helper()
+		b.read()
+		if len(b.monitors) != want {
+			t.Errorf("got %d monitors, want %d", len(b.monitors), want)
+		}
+	}
+
+	expect(2)
+	broken = true
+	expect(1)
+	broken = false
+	b.lastDetect = b.lastDetect.Add(-missingMonitorDetectInterval)
+	expect(2)
 }

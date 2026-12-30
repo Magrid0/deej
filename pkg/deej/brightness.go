@@ -35,6 +35,7 @@ type brightnessControl struct {
 
 	// only used by work
 	lastDetect time.Time
+	missing    bool // whether there are none, or one has stopped answering
 	problem    string
 }
 
@@ -51,8 +52,9 @@ const (
 	// the monitor itself and other programs can change the brightness, too
 	brightnessMaxAge = 5 * time.Second
 
-	// how often to look for monitors if there are none
-	monitorDetectInterval = 30 * time.Second
+	// how often to look for monitors, and how often if any of them is missing
+	monitorDetectInterval        = 10 * time.Minute
+	missingMonitorDetectInterval = 30 * time.Second
 )
 
 var (
@@ -193,14 +195,16 @@ func toLevel(brightness float32, max int) int {
 	return int(brightness*float32(max) + 0.5)
 }
 
-// read gets the current brightness of all monitors, and looks for them first if necessary
+// read gets the current brightness of all monitors, and regularly looks for new ones first
 func (b *brightnessControl) read() {
 	monitors := append([]monitor{}, b.monitors...)
 
-	if len(monitors) == 0 {
-		if time.Since(b.lastDetect) < monitorDetectInterval {
-			return
-		}
+	interval := monitorDetectInterval
+	if b.missing || len(monitors) == 0 {
+		interval = missingMonitorDetectInterval
+	}
+
+	if time.Since(b.lastDetect) >= interval {
 		b.lastDetect = time.Now()
 
 		output, err := b.run("detect", "--terse")
@@ -208,7 +212,19 @@ func (b *brightnessControl) read() {
 			b.report(err.Error())
 			return
 		}
-		monitors = parseMonitors(output)
+
+		detected := parseMonitors(output)
+		for i := range detected {
+			for _, known := range monitors {
+				if known.bus == detected[i].bus && known.name == detected[i].name {
+					detected[i] = known
+				}
+			}
+		}
+		b.missing = len(detected) < len(monitors)
+		monitors = detected
+	} else if len(monitors) == 0 {
+		return
 	}
 
 	available := []monitor{}
@@ -234,6 +250,10 @@ func (b *brightnessControl) read() {
 			monitor.brightness = float32(current) / float32(monitor.max)
 		}
 		available = append(available, monitor)
+	}
+
+	if len(available) < len(monitors) {
+		b.missing = true
 	}
 
 	if len(available) == 0 {

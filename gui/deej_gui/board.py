@@ -364,7 +364,7 @@ class Board(Gtk.Widget):
 
         actual = knob["actual"]
         if self.active and actual is not None and abs(actual - (knob["volume"] or 0)) > MIN_MARKED_DIFFERENCE:
-            marker = math.radians(-SWEEP / 2 + SWEEP * actual)
+            marker = math.radians(-SWEEP / 2 + SWEEP * min(1, actual))
             marker_x, marker_y = x + 15.2 * math.sin(marker), y - 15.2 * math.cos(marker)
             self._circle(snapshot, marker_x, marker_y, 2, accent)
             self._circle(snapshot, marker_x, marker_y, 1.2, color("white"))

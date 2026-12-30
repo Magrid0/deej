@@ -40,6 +40,9 @@ const (
 
 var colorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
+// text that means something else in older versions of YAML, which is what the config is read with
+var ambiguousTextPattern = regexp.MustCompile(`(?i)^(y|n|yes|no|on|off|true|false|null|~|[-+.]?[0-9].*)$`)
+
 func isValidAlignment(degrees int) bool {
 	return degrees >= -180 && degrees <= 180
 }
@@ -322,6 +325,9 @@ func restoreEmptyLines(original []byte, updated []byte) []byte {
 func stringNode(value string) *yaml.Node {
 	node := &yaml.Node{}
 	node.SetString(value)
+	if ambiguousTextPattern.MatchString(value) {
+		node.Style = yaml.DoubleQuotedStyle
+	}
 
 	return node
 }

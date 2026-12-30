@@ -574,7 +574,7 @@ PluginComponent {
                     // where the volume actually is, if the knob is somewhere else
                     Item {
                         anchors.centerIn: parent
-                        rotation: view.sweep * (knob.actual - 0.5)
+                        rotation: view.sweep * (Math.min(1, knob.actual) - 0.5)
                         visible: view.active && knob.actual >= 0 && Math.abs(knob.actual - (view.values[knob.index] ?? 0)) > 0.03
 
                         Rectangle {
