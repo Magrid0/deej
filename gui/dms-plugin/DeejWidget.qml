@@ -73,8 +73,18 @@ PluginComponent {
     onTopicsChanged: watch()
 
     layerNamespacePlugin: "deej"
-    pillIcon: "tune"
+    horizontalBarPill: knobPill
+    verticalBarPill: knobPill
     pillIconColor: boardConnected ? Theme.widgetIconColor : Theme.withAlpha(Theme.widgetIconColor, 0.4)
+
+    Component {
+        id: knobPill
+
+        KnobIcon {
+            size: root.iconSize > 0 ? root.iconSize : Theme.iconSizeSmall
+            color: root.pillIconColor
+        }
+    }
 
     DSocket {
         id: socket
