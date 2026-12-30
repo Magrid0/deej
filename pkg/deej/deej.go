@@ -78,6 +78,7 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 	d.sessions = sessions
 	d.control = newControlServer(d, logger)
 	config.onLoad = d.control.configChanged
+	sessions.brightness.onChange = d.control.brightnessChanged
 
 	logger.Debug("Created deej instance")
 

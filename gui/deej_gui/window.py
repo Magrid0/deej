@@ -207,6 +207,16 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.noise.connect("notify::selected", self._on_noise)
         knobs.add(self.noise)
 
+        beta = Adw.PreferencesGroup(title="Beta")
+        page.add(beta)
+
+        self.dimming = Adw.SwitchRow(
+            title="Dim other monitors",
+            subtitle="Darkens monitors that the brightness knob can't control. Needs the bar widget, and makes screenshots darker, too",
+        )
+        self.dimming.connect("notify::active", self._on_dimming)
+        beta.add(self.dimming)
+
         connection = Adw.PreferencesGroup(title="Connection")
         page.add(connection)
 
@@ -229,6 +239,7 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         self._updating = True
         self.invert.set_active(config["invert_sliders"])
+        self.dimming.set_active(config.get("dim_other_monitors", False))
         self.noise.set_selected([level for level, _ in NOISE_LEVELS].index(config["noise_reduction"]))
 
         ports = [("auto", "Automatic")] + [(port["path"], port["name"]) for port in board["ports"]]
@@ -246,6 +257,10 @@ class SettingsDialog(Adw.PreferencesDialog):
     def _on_invert(self, row, _property):
         if not self._updating:
             self.change({"invert_sliders": row.get_active()})
+
+    def _on_dimming(self, row, _property):
+        if not self._updating:
+            self.change({"dim_other_monitors": row.get_active()})
 
     def _on_noise(self, row, _property):
         if not self._updating:

@@ -60,7 +60,7 @@ with open(f"{BIN}/ddcutil", "w") as f:
 #!/bin/sh
 sleep 0.1
 case "$1" in
-    detect) printf 'Invalid display\\n   I2C bus:          /dev/i2c-3\\n\\nDisplay 1\\n   I2C bus:          /dev/i2c-7\\n   Monitor:          ABC:Fake Monitor:123\\n' ;;
+    detect) printf 'Invalid display\\n   I2C bus:          /dev/i2c-3\\n   DRM connector:    card1-%s\\n   Monitor:          ABC:Other Monitor:1\\n\\nDisplay 1\\n   I2C bus:          /dev/i2c-7\\n   Monitor:          ABC:Fake Monitor:123\\n' "${{OTHER_CONNECTOR:-HDMI-A-1}}" ;;
     getvcp) [ "$4" = 7 ] && echo "VCP 10 C $(cat {BRIGHTNESS}) 100" ;;
     setvcp) [ "$5" = 7 ] && echo "$3" > {BRIGHTNESS} ;;
 esac
@@ -443,7 +443,7 @@ def test_clients():
     board.send("512|205|0|512|307")
     board.send("512|205|717|512|307")
 
-    client = Client("board", "config", "positions", "apps")
+    client = Client("board", "config", "positions", "apps", "dimming")
     time.sleep(0.5)
     check("client sees the board", lambda: (client.latest["board"]["connected"], client.latest["board"]["port"]), (True, board.path))
     check("client sees live positions", lambda: client.latest["positions"]["raw"], [512, 205, 717, 512, 307])
@@ -572,6 +572,18 @@ def test_clients():
         time.sleep(0.03)
     board.send("512|205|819|1023|307")
     check("brightness reaches the end", brightness, 100)
+
+    other = {"name": "Other Monitor", "connector": "HDMI-A-1"}
+    dimming = lambda: (client.latest["dimming"]["monitors"], client.latest["dimming"]["brightness"])
+    check("other monitors are left alone by default", dimming, ([], 0))
+    check("dimming other monitors", lambda: client.set(dim_other_monitors=True), "")
+    check("client gets the other monitor", dimming, ([other], 1))
+    board.send("512|205|819|0|307")
+    check("dimming follows the brightness", dimming, ([other], 0))
+    check("not dimming other monitors", lambda: client.set(dim_other_monitors=False), "")
+    check("dimming stops", dimming, ([], 0))
+    client.set(dim_other_monitors=True)
+
     with open(BRIGHTNESS, "w") as f:
         f.write("40")
     client.set(slider_mapping={"3": ["discord"]})
@@ -583,8 +595,9 @@ def test_clients():
     deej.wait()
     start(*DEEJ, log="deej", cwd=DEEJ_DIR)
     time.sleep(1)
-    client = Client("apps")
+    client = Client("apps", "dimming")
     time.sleep(0.5)
+    check("dimming continues after a restart", dimming, ([other], 0.4))
     check("recent apps survive a restart", lambda: "mygame" in recent(), True)
 
 

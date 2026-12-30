@@ -2,10 +2,12 @@ import QtQuick
 import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Common
 import qs.DCommon.Common
 import qs.DCommon.Widgets
 import qs.Modules.Plugins
+import qs.Services
 
 // A bar button that opens a live view of the board. Right-clicking a knob puts an
 // app on it, all other settings are up to deej's window. See AGENTS.md for the messages.
@@ -20,16 +22,17 @@ PluginComponent {
     property var positions: null
     property var apps: null
     property var levels: null
+    property var dimming: null
 
-    // the result of the last change, and what reverts it
+    // the result of the last change, and the settings that revert it
     property string message: ""
-    property var undoMapping: null
+    property var undoSettings: null
 
     readonly property bool running: socket.linkUp
     readonly property bool boardConnected: running && (board?.connected ?? false)
 
     // everything else is only needed while someone's looking
-    readonly property var topics: interactionActive ? ["board", "config", "positions", "apps", "levels"] : ["board"]
+    readonly property var topics: interactionActive ? ["board", "dimming", "config", "positions", "apps", "levels"] : ["board", "dimming"]
 
     readonly property string status: {
         if (!running)
@@ -132,25 +135,121 @@ PluginComponent {
         }
 
         const label = sliderLabel(index);
-        setMapping(after);
-        message = app.name + " is now on " + label;
-        undoMapping = before;
+        change({
+            "slider_mapping": after
+        });
+        showMessage(app.name + " is now on " + label, {
+            "slider_mapping": before
+        });
+    }
+
+    function showMessage(text, undo) {
+        message = text;
+        undoSettings = undo;
         messageTimer.restart();
     }
 
     function undo() {
-        setMapping(undoMapping);
+        change(undoSettings);
         message = "";
-        undoMapping = null;
+        undoSettings = null;
     }
 
-    function setMapping(mapping) {
+    function change(settings) {
         socket.send({
             "type": "set",
-            "settings": {
-                "slider_mapping": mapping
-            }
+            "settings": settings
         });
+    }
+
+    // Beta: monitors whose brightness can't be controlled get a black layer instead, which
+    // lets less light through the darker the others are. To remove this, delete everything
+    // that mentions "dimming" here
+
+    readonly property var dimmedMonitors: running ? dimming?.monitors ?? [] : []
+
+    function stopDimming() {
+        change({
+            "dim_other_monitors": false
+        });
+        showMessage("Dimming is off", {
+            "dim_other_monitors": true
+        });
+    }
+
+    // How dark the layer has to be for losing as much light as a monitor does at this
+    // brightness. Monitors still give about a quarter of their light at 0%, and the
+    // colors on the screen aren't linear
+    function dimmingOpacity(brightness) {
+        const light = 0.25 + 0.75 * Math.max(0, Math.min(1, brightness));
+        return 1 - Math.pow(light, 1 / 2.2);
+    }
+
+    // every bar has its own widget, but the layers would add up
+    property bool drawsDimming: false
+
+    function claimDimming() {
+        if (!PluginService.getGlobalVar("deej", "dimmingWidget", null))
+            PluginService.setGlobalVar("deej", "dimmingWidget", root);
+        drawsDimming = PluginService.getGlobalVar("deej", "dimmingWidget", null) === root;
+    }
+
+    Component.onCompleted: claimDimming()
+    Component.onDestruction: {
+        if (drawsDimming)
+            PluginService.setGlobalVar("deej", "dimmingWidget", null);
+    }
+
+    Connections {
+        target: PluginService
+
+        function onGlobalVarChanged(pluginId, varName) {
+            if (pluginId === "deej" && varName === "dimmingWidget" && !root.drawsDimming)
+                root.claimDimming();
+        }
+    }
+
+    Variants {
+        model: root.drawsDimming ? Quickshell.screens.filter(screen => root.dimmedMonitors.some(monitor => monitor.connector === screen.name)) : []
+
+        PanelWindow {
+            id: dimmingLayer
+
+            required property var modelData
+
+            screen: modelData
+            visible: dimmingShade.opacity > 0.005
+            color: "transparent"
+
+            // clicks go through it
+            mask: Region {}
+
+            WlrLayershell.namespace: "dms:deej-dimming"
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.exclusionMode: ExclusionMode.Ignore
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+            anchors {
+                top: true
+                bottom: true
+                left: true
+                right: true
+            }
+
+            Rectangle {
+                id: dimmingShade
+
+                anchors.fill: parent
+                color: "black"
+                opacity: root.dimmingOpacity(root.dimming?.brightness ?? 1)
+
+                Behavior on opacity {
+                    NumberAnimation {
+                        duration: 150
+                    }
+                }
+            }
+        }
     }
 
     onTopicsChanged: watch()
@@ -160,7 +259,7 @@ PluginComponent {
         interval: 6000
         onTriggered: {
             root.message = "";
-            root.undoMapping = null;
+            root.undoSettings = null;
         }
     }
 
@@ -264,12 +363,12 @@ PluginComponent {
                 case "levels":
                     root.levels = message;
                     break;
+                case "dimming":
+                    root.dimming = message;
+                    break;
                 case "result":
-                    if (message.error) {
-                        root.message = "Not saved: " + message.error;
-                        root.undoMapping = null;
-                        messageTimer.restart();
-                    }
+                    if (message.error)
+                        root.showMessage("Not saved: " + message.error, null);
                     break;
                 }
             }
@@ -302,7 +401,7 @@ PluginComponent {
 
                     StyledText {
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: root.undoMapping !== null
+                        visible: root.undoSettings !== null
                         font.pixelSize: Theme.fontSizeSmall
                         font.weight: Font.Medium
                         color: Theme.primary
@@ -343,6 +442,44 @@ PluginComponent {
                 assignable: root.assignableApps
                 sliderOf: root.sliderOf
                 onAssigned: (index, app) => root.assign(index, app)
+            }
+
+            Item {
+                width: parent.width
+                height: visible ? 32 : 0
+                visible: root.dimmedMonitors.length > 0
+
+                StyledText {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.spacingM
+                    anchors.right: stopDimmingButton.left
+                    anchors.rightMargin: Theme.spacingM
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
+                    wrapMode: Text.NoWrap
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceVariantText
+                    text: "Dimming " + root.dimmedMonitors.map(monitor => monitor.name).join(", ") + " (beta)"
+                }
+
+                StyledText {
+                    id: stopDimmingButton
+
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.spacingM
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: Font.Medium
+                    color: Theme.primary
+                    text: "Turn off"
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.spacingS
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.stopDimming()
+                    }
+                }
             }
         }
     }

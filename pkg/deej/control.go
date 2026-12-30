@@ -65,6 +65,7 @@ const (
 	topicPositions = "positions"
 	topicApps      = "apps"
 	topicLevels    = "levels"
+	topicDimming   = "dimming"
 
 	// only while someone's watching
 	appsUpdateInterval   = 100 * time.Millisecond
@@ -107,6 +108,8 @@ type configMessage struct {
 	InvertSliders  bool                   `json:"invert_sliders"`
 	NoiseReduction string                 `json:"noise_reduction"`
 	COMPort        string                 `json:"com_port"`
+
+	DimOtherMonitors bool `json:"dim_other_monitors"`
 }
 
 type sliderSettings struct {
@@ -139,6 +142,13 @@ type levelsMessage struct {
 
 	// by slider: how loud the loudest app on it is, from 0 to 1 on the scale of a meter
 	Levels []float32 `json:"levels"`
+}
+
+// dimmingMessage tells the desktop which monitors to make darker by itself (beta)
+type dimmingMessage struct {
+	Type       string         `json:"type"`
+	Monitors   []otherMonitor `json:"monitors"`
+	Brightness float32        `json:"brightness"` // of the monitors that can be controlled
 }
 
 type appInfo struct {
@@ -456,6 +466,33 @@ func (c *controlServer) configChanged() {
 	defer c.lock.Unlock()
 
 	c.publish(topicConfig, message)
+	c.publishDimming()
+
+	// this gets the brightness if necessary, which publishes it as well
+	c.deej.sessions.brightness.setKeepKnown(message.DimOtherMonitors)
+}
+
+// brightnessChanged reports the brightness of all monitors
+func (c *controlServer) brightnessChanged() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.publishDimming()
+}
+
+// publishDimming must be called with the lock held. This gets the current values
+// itself, so that an outdated message can't end up being the last one
+func (c *controlServer) publishDimming() {
+	message := dimmingMessage{Type: topicDimming, Monitors: []otherMonitor{}}
+
+	if c.deej.config.dimOtherMonitors() {
+		if monitors, brightness := c.deej.sessions.brightness.getOthers(); len(monitors) > 0 {
+			message.Monitors = monitors
+			message.Brightness = brightness
+		}
+	}
+
+	c.publish(topicDimming, message)
 }
 
 func (c *controlServer) setApps(message appsMessage, levelSources map[int]map[levelSource]float32) {

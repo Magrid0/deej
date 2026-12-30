@@ -36,7 +36,7 @@ func TestMoveGradually(t *testing.T) {
 }
 
 func TestParseMonitors(t *testing.T) {
-	got := parseMonitors(`Invalid display
+	got, others := parseMonitors(`Invalid display
    I2C bus:          /dev/i2c-8
    DRM connector:    card1-HDMI-A-1
    Monitor:          HWP:HP S2031:123
@@ -45,10 +45,21 @@ Display 1
    I2C bus:          /dev/i2c-11
    DRM connector:    card1-DP-3
    Monitor:          GSM:LG ULTRAGEAR:456
+
+Invalid display
+   I2C bus:          /dev/i2c-3
+   DRM connector:    card1-eDP-1
+   Monitor:          ABC::
+
+Invalid display
+   I2C bus:          /dev/i2c-4
 `)
 
 	if want := []monitor{{name: "LG ULTRAGEAR", bus: "11"}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+	if want := []otherMonitor{{Name: "HP S2031", Connector: "HDMI-A-1"}}; !reflect.DeepEqual(others, want) {
+		t.Errorf("got %+v, want %+v", others, want)
 	}
 }
 

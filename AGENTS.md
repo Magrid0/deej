@@ -124,6 +124,11 @@ The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are 
   use a fake `ddcutil` and never the real monitor.
 - `deej.current` and `deej.brightness` ignore `Initial` slider events (startup, config reload), as these don't come
   from someone moving a slider.
+- **Beta: dimming other monitors** (`dim_other_monitors`, off by default). `ddcutil` lists monitors that it can't control as "Invalid
+  display", with their connector. The widget draws a see-through black layer on those, in `DeejWidget.qml`, that follows the
+  brightness of the first controllable monitor. It never makes them look darker than about half as bright, and disappears if deej
+  stops. The backlight stays the same, screenshots get darker, too, and changes by other programs are only noticed when the
+  slider moves or a UI asks for the brightness. To remove the feature, revert the commit "Add dimming of other monitors (beta)".
 - `$NIRI_SOCKET` is just the first socket to be tried, since the service can start before niri and outlive it.
 
 ### Config
@@ -151,10 +156,11 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to deej | `set` | `settings`: only what changes, see `configSettings`. Empty values remove a slider's setting |
 | to UI | `result` | Answer to both, with the request's `id` and an `error` (empty if it worked) |
 | to UI | `board` | `connected`, `port`, `problem`, available `ports`, deej's `version` |
-| to UI | `config` | `sliders` (targets, name, color, alignment), `invert_sliders`, `noise_reduction`, `com_port` |
+| to UI | `config` | `sliders` (targets, name, color, alignment), `invert_sliders`, `noise_reduction`, `com_port`, `dim_other_monitors` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
 | to UI | `apps` | `apps` that are playing, `recent` ones that aren't any more (latest first), `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
 | to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to -6 dB |
+| to UI | `dimming` | `monitors` to dim (`name`, `connector`), none if that's off, and the `brightness` to follow |
 
 ```sh
 # needs socat
@@ -190,7 +196,8 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - The panel next to the board can be hidden. The window remembers that in `~/.local/state/deej/window.json`, since it's not
   something that deej needs to know.
 - Volume and brightness replace each other on a knob, since they make no sense together.
-- The widget only watches `board` until its popup opens.
+- The widget only watches `board` and `dimming` until its popup opens.
+- Every bar has its own instance of the widget. `claimDimming` makes sure that only one of them draws the layers.
 - After installing a new version of the widget, `dms ipc call plugins reload deej` loads it without restarting the shell. Keep
   everything in `DeejWidget.qml` for this to work, since a running shell doesn't notice added or changed files next to it.
   If reloading fails, the widget is disabled until `dms ipc call plugins enable deej`.

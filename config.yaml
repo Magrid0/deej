@@ -23,6 +23,10 @@ slider_mapping:
 # slider_alignment:
 #   1: -12
 
+# beta: set this to true to also darken monitors that deej.brightness can't control. this draws a see-through black layer
+# on them, and needs the DankMaterialShell widget
+# dim_other_monitors: false
+
 # set this to true if you want the controls inverted (i.e. top is 0%, bottom is 100%)
 invert_sliders: false
 
