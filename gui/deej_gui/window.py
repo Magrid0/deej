@@ -17,11 +17,10 @@ from .targets import BRIGHTNESS, SPECIAL_TARGETS, normalize, slider_label, targe
 
 APP_ID = "io.github.magrid0.deej"
 
-# the names have to be short, or else they get cut off
 NOISE_LEVELS = [
-    ("low", "Low", "Every small movement counts"),
-    ("default", "Normal", "Right for most knobs"),
-    ("high", "High", "For knobs that jump around"),
+    ("low", "Low: every small movement counts"),
+    ("default", "Normal"),
+    ("high", "High: for knobs that jump around"),
 ]
 
 
@@ -61,6 +60,44 @@ def icon_button(icon, tooltip, on_click):
     button = Gtk.Button(icon_name=icon, tooltip_text=tooltip, valign=Gtk.Align.CENTER, css_classes=["flat"])
     button.connect("clicked", lambda _button: on_click())
     return button
+
+
+def show_full_text(row):
+    """Makes a combo row show all of its text, since it normally cuts off everything after 20 characters."""
+
+    def set_up_selected(_factory, item):
+        item.set_child(Gtk.Label(xalign=1, justify=Gtk.Justification.RIGHT, wrap=True))
+
+    def bind_selected(_factory, item):
+        item.get_child().set_label(item.get_item().get_string())
+
+    def set_up_choice(_factory, item):
+        box = Gtk.Box(spacing=12)
+        box.append(Gtk.Label(xalign=0, hexpand=True))
+        box.append(Gtk.Image(icon_name="object-select-symbolic"))
+        item.set_child(box)
+
+    def update_check(item):
+        item.get_child().get_last_child().set_opacity(row.get_selected() == item.get_position())
+
+    def bind_choice(_factory, item):
+        item.get_child().get_first_child().set_label(item.get_item().get_string())
+        item.handler = row.connect("notify::selected", lambda *_: update_check(item))
+        update_check(item)
+
+    def unbind_choice(_factory, item):
+        row.disconnect(item.handler)
+
+    selected = Gtk.SignalListItemFactory()
+    selected.connect("setup", set_up_selected)
+    selected.connect("bind", bind_selected)
+    row.set_factory(selected)
+
+    choices = Gtk.SignalListItemFactory()
+    choices.connect("setup", set_up_choice)
+    choices.connect("bind", bind_choice)
+    choices.connect("unbind", unbind_choice)
+    row.set_list_factory(choices)
 
 
 class RowGroup(Adw.PreferencesGroup):
@@ -204,8 +241,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.invert.connect("notify::active", self._on_invert)
         knobs.add(self.invert)
 
-        self.noise = Adw.ComboRow(title="Noise reduction", model=Gtk.StringList.new([name for _, name, _ in NOISE_LEVELS]))
+        self.noise = Adw.ComboRow(title="Noise reduction", model=Gtk.StringList.new([name for _, name in NOISE_LEVELS]))
         self.noise.connect("notify::selected", self._on_noise)
+        show_full_text(self.noise)
         knobs.add(self.noise)
 
         beta = Adw.PreferencesGroup(title="Beta")
@@ -241,9 +279,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._updating = True
         self.invert.set_active(config["invert_sliders"])
         self.dimming.set_active(config.get("dim_other_monitors", False))
-        noise_level = [level for level, _, _ in NOISE_LEVELS].index(config["noise_reduction"])
-        self.noise.set_selected(noise_level)
-        self.noise.set_subtitle(NOISE_LEVELS[noise_level][2])
+        self.noise.set_selected([level for level, _ in NOISE_LEVELS].index(config["noise_reduction"]))
 
         ports = [("auto", "Automatic")] + [(port["path"], port["name"]) for port in board["ports"]]
         if config["com_port"] not in [path for path, _ in ports]:
