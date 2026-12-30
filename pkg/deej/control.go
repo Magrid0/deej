@@ -42,7 +42,7 @@ type controlServer struct {
 	board     boardMessage
 	positions positionsMessage
 
-	// what to measure for each slider, and its volume
+	// what to measure for each slider, and the volume that's applied to it afterwards
 	levelSources map[int]map[levelSource]float32
 }
 
@@ -70,9 +70,10 @@ const (
 	appsUpdateInterval   = 100 * time.Millisecond
 	levelsUpdateInterval = 33 * time.Millisecond
 
-	// both ends of the meters. music is usually between -30 and -10 dB on average
-	minLevelDecibels    = -36
-	maxLevelDecibels    = -3
+	// both ends of the meters. music is usually between -30 and -10 dB on average, and
+	// a volume of 30% makes that 31 dB less
+	minLevelDecibels    = -60
+	maxLevelDecibels    = -6
 	levelsRetryInterval = time.Second
 
 	controlWriteTimeout = 5 * time.Second
@@ -563,16 +564,15 @@ func (c *controlServer) measureLevels() {
 	}
 }
 
-// toMeterLevel turns an amplitude into a level from 0 to 1 on a decibel scale. It's
-// the level before the app's volume, like that of a mixer's channels: meters would
-// hardly move at low volumes otherwise
+// toMeterLevel turns an amplitude into a level from 0 to 1 on a decibel scale, after
+// applying a volume to it
 func toMeterLevel(amplitude float64, volume float32) float32 {
 	if amplitude <= 0 || volume <= 0 {
 		return 0
 	}
 
 	// PulseAudio's volumes are cubic
-	decibels := 20*math.Log10(amplitude) - 60*math.Log10(float64(volume))
+	decibels := 20*math.Log10(amplitude) + 60*math.Log10(float64(volume))
 	level := (decibels - minLevelDecibels) / (maxLevelDecibels - minLevelDecibels)
 
 	return float32(math.Round(math.Max(0, math.Min(1, level))*100) / 100)
@@ -599,13 +599,13 @@ func (m *sessionMap) describe() (appsMessage, map[int]map[levelSource]float32) {
 	message.Focused = describeSessions(m.focusedSessions())
 
 	levelSources := map[int]map[levelSource]float32{}
-	addLevelSource := func(slider int, session Session) {
+	addLevelSource := func(slider int, session Session, volume float32) {
 		if provider, ok := session.(levelSourceProvider); ok {
 			if source, ok := provider.LevelSource(); ok && !source.isOutput {
 				if levelSources[slider] == nil {
 					levelSources[slider] = map[levelSource]float32{}
 				}
-				levelSources[slider][source] = session.GetVolume()
+				levelSources[slider][source] = volume
 			}
 		}
 	}
@@ -621,12 +621,14 @@ func (m *sessionMap) describe() (appsMessage, map[int]map[levelSource]float32) {
 			message.Targets[target] = describeSessions(sessions)
 
 			for _, session := range sessions {
-				addLevelSource(sliderIdx, session)
+				addLevelSource(sliderIdx, session, 1)
 
-				// the output's own level would depend on the volumes of all apps
-				if session.Key() == masterSessionName && session.GetVolume() > 0 {
+				// whether recording an output includes its volume depends on the device,
+				// so this uses the loudest app instead
+				if session.Key() == masterSessionName {
+					volume := session.GetVolume()
 					for _, app := range allSessions {
-						addLevelSource(sliderIdx, app)
+						addLevelSource(sliderIdx, app, volume)
 					}
 				}
 			}

@@ -135,9 +135,8 @@ func TestToMeterLevel(t *testing.T) {
 		{0.5, 0, 0},
 		{0.001, 1, 0},
 		{1, 1, 1},
-		{0.106, 1, 0.5},               // -19.5 dB
-		{0.106 * 0.125, 0.5, 0.5},     // the same at half the volume
-		{0.106 * 0.000125, 0.05, 0.5}, // and when it's almost off
+		{0.0224, 1, 0.5},       // -33 dB
+		{0.0224 * 8, 0.5, 0.5}, // 8 times the amplitude, but half the volume
 	} {
 		if got := toMeterLevel(test.amplitude, test.volume); got != test.want {
 			t.Errorf("%+v: got %v", test, got)

@@ -413,7 +413,7 @@ noise_reduction: low
     check("sound has a level", lambda: [level > 0.8 for level in current_levels()], [True, True, False, False, False])
     board.send("1023|307|0|512|307")
     time.sleep(1)
-    check("levels don't depend on the volume", lambda: [level > 0.8 for level in current_levels()], [True, True, False, False, False])
+    check("levels go down with the volume", lambda: [0.3 < level < 0.5 for level in current_levels()], [True, True, False, False, False])
     board.send("1023|0|0|512|307")
     check("no level at a volume of 0", current_levels, [0, 0, 0, 0, 0])
     check("meters are recording", lambda: recordings() > 0, True)

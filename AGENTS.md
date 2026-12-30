@@ -146,7 +146,7 @@ exclusively, so this is the only way for UIs to see the board. It's optional: de
 | to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
 | to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
 | to UI | `apps` | `apps` that are playing, `targets`: which apps (or monitors) each configured target refers to now, and `focused` |
-| to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -36 to -3 dB |
+| to UI | `levels` | `levels`: how loud each slider's apps are, 0 to 1 from -60 to -6 dB |
 
 ```sh
 # needs socat
@@ -159,12 +159,11 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
   (`wine64-preloader`, `electron`).
 
-- Levels work like the channel meters of a mixer: the average (RMS) of each app over 64 ms, 30 times per second, before its volume.
-  The scale is -36 to -3 dB, which is where music moves. After the volume, and on a scale that reaches silence, meters hardly
-  move at all. `master` shows the loudest app.
-- Apps can only be recorded after their volume, so it's calculated back. This happens on a separate connection that's only open
-  while someone watches `levels`. Microphones are left out, since recording one turns on the desktop's microphone indicator. The
-  recordings are called "monitor" so that DankMaterialShell ignores them.
+- Levels are the average (RMS) of each app over 64 ms, 30 times per second, on a scale from -60 to -6 dB. That's after its volume:
+  the maintainer wants meters to go higher when the volume does. `master` shows the loudest app, after the output's volume.
+- Measuring happens on a separate connection that's only open while someone watches `levels`. Microphones are left out, since
+  recording one turns on the desktop's microphone indicator. The recordings are called "monitor" so that DankMaterialShell ignores
+  them.
 - PipeWire doesn't answer requests to record a paused (corked) app until it continues. So these are left out, and recordings are
   started again if nothing arrives any more. After a timeout, the connection has to be closed to get rid of the recording.
 
