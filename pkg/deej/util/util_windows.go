@@ -19,10 +19,10 @@ var (
 	lastGetCurrentWindowCall   = time.Now()
 )
 
-func getCurrentWindowNames() ([]string, []string, error) {
+func getCurrentWindowNames() ([][]string, error) {
 	processNames, err := getCurrentWindowProcessNames()
 
-	return processNames, nil, err
+	return [][]string{processNames}, err
 }
 
 func getCurrentWindowProcessNames() ([]string, error) {

@@ -471,7 +471,7 @@ func (m *sessionMap) sessionsForTarget(target string) []Session {
 
 	// get current active window
 	case specialTargetCurrentWindow:
-		processNames, titles, err := util.GetCurrentWindowNames()
+		nameGroups, err := util.GetCurrentWindowNames()
 
 		// silently ignore errors here, as this is on deej's "hot path" (and
 		// the active window may be unavailable, or niri may not be running)
@@ -479,12 +479,13 @@ func (m *sessionMap) sessionsForTarget(target string) []Session {
 			return nil
 		}
 
-		// titles can say anything (like the name of another app), so they're just a last resort
-		if sessions := m.get(processNames...); len(sessions) > 0 {
-			return sessions
+		for _, names := range nameGroups {
+			if sessions := m.get(names...); len(sessions) > 0 {
+				return sessions
+			}
 		}
 
-		return m.get(titles...)
+		return nil
 
 	// get currently unmapped sessions
 	case specialTargetAllUnmapped:

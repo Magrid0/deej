@@ -28,29 +28,57 @@ type niriReply struct {
 	Err *string `json:"Err"`
 }
 
-// getCurrentWindowNames queries niri's IPC for the focused window. The process
-// names are the process's comm, its executable's basename, and the window's
-// app_id. For XWayland apps niri may report xwayland-satellite as the PID, so
-// the title can be the only link to a game's audio stream.
-func getCurrentWindowNames() ([]string, []string, error) {
+// getCurrentWindowNames queries niri's IPC for the focused window. Its app_id
+// comes first: process names can be shared by unrelated apps (such as electron or
+// wine64-preloader), and for XWayland apps niri may report xwayland-satellite as
+// the PID. Titles can say anything, including the name of another app.
+func getCurrentWindowNames() ([][]string, error) {
 	window, err := getNiriFocusedWindow()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if window == nil {
-		return nil, nil, nil
+		return nil, nil
+	}
+
+	processNames := []string{}
+	if window.PID != nil {
+		processNames = ProcessNames(*window.PID)
+	}
+
+	return [][]string{
+		uniqueNonEmpty([]string{window.AppID}),
+		processNames,
+		uniqueNonEmpty([]string{window.Title}),
+	}, nil
+}
+
+// SteamWindowNames returns the app_id that Proton gives to the windows of a
+// process, if it was started by Steam (or something compatible, like umu). It's
+// often the only thing that windows and audio streams of a game have in common:
+// the former don't say which executable they belong to.
+func SteamWindowNames(pid int) []string {
+	if pid <= 0 {
+		return nil
+	}
+
+	environment, err := ioutil.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return nil
 	}
 
 	names := []string{}
 
-	if window.PID != nil {
-		names = append(names, ProcessNames(*window.PID)...)
+	for _, variable := range strings.Split(string(environment), "\x00") {
+		for _, prefix := range []string{"SteamAppId=", "STEAM_COMPAT_APP_ID="} {
+			if appID := strings.TrimPrefix(variable, prefix); appID != variable && appID != "" {
+				names = append(names, "steam_app_"+appID)
+			}
+		}
 	}
 
-	names = append(names, window.AppID)
-
-	return uniqueNonEmpty(names), uniqueNonEmpty([]string{window.Title}), nil
+	return uniqueNonEmpty(names)
 }
 
 // ProcessNames returns the names a running process goes by: its comm (which is

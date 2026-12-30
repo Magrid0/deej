@@ -232,6 +232,8 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 		// sink input. The owning PipeWire client still has the real identity,
 		// so ask it for the application name, binary, and PID.
 		var pidAliases []string
+		pid := propPID(info.Properties)
+
 		if binaryNameString == "" || appNameString == "" {
 			clientAppName, clientBinaryName, clientPID := sf.getClientIdentity(info.ClientIndex)
 
@@ -244,7 +246,14 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 			}
 
 			pidAliases = util.ProcessNames(clientPID)
+
+			if pid == 0 {
+				pid = clientPID
+			}
 		}
+
+		// Proton games also go by what their windows are called
+		pidAliases = append(pidAliases, util.SteamWindowNames(pid)...)
 
 		processName, aliases := sinkInputSessionNames(
 			binaryNameString,
@@ -305,13 +314,17 @@ func (sf *paSessionFinder) getClientIdentity(clientIndex uint32) (appName string
 	appName = propString(reply.Properties, "application.name")
 	binaryName = propString(reply.Properties, "application.process.binary")
 
-	if pidValue := propString(reply.Properties, "application.process.id"); pidValue != "" {
-		if parsedPID, err := strconv.Atoi(pidValue); err == nil {
-			pid = parsedPID
-		}
+	return appName, binaryName, propPID(reply.Properties)
+}
+
+// propPID returns the process ID from a stream's or client's properties, or 0 if there's none
+func propPID(props proto.PropList) int {
+	pid, err := strconv.Atoi(propString(props, "application.process.id"))
+	if err != nil {
+		return 0
 	}
 
-	return appName, binaryName, pid
+	return pid
 }
 
 func propString(props proto.PropList, key string) string {

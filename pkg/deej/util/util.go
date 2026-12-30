@@ -64,11 +64,12 @@ func NormalizeName(value string) string {
 }
 
 // GetCurrentWindowNames returns names that the app behind the current foreground
-// window could go by. Process names include their extension, if applicable. On
-// Windows this includes child processes belonging to the window; on Linux it's
-// the focused app's executable and app_id under niri. Titles are far less
-// reliable, and only provided on Linux.
-func GetCurrentWindowNames() (processNames []string, titles []string, err error) {
+// window could go by. They're grouped by how specific they are, so a group should
+// only be used if nothing matches the ones before it. On Windows there's a single
+// group with the process names (including extension) of the window and its
+// children; on Linux it's the focused window's app_id, process names and title
+// under niri.
+func GetCurrentWindowNames() ([][]string, error) {
 	return getCurrentWindowNames()
 }
 

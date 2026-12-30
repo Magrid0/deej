@@ -89,8 +89,13 @@ Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
   goes by its application name and, if properties are missing, the names of the process that owns the client. Example:
   Tauon has no properties on its stream, but can be addressed as `tauon` or `tauonmb`.
 - Names are compared without case, spaces and punctuation: `Watch_Dogs 2` is `WatchDogs2`.
-- `deej.current` looks for sessions by the focused window's process names and `app_id`, and only if there are none by its
-  title. For XWayland apps the PID can be that of `xwayland-satellite`, so a title is sometimes all there is.
+- `deej.current` looks for sessions by the focused window's `app_id`, then its process names, then its title, and stops at
+  the first of these that matches something. Process names can be shared by unrelated apps (`electron`,
+  `wine64-preloader`), and for XWayland apps niri's PID can be that of `xwayland-satellite`.
+- Windows of Proton games are called `steam_app_<id>`, while their streams only mention the `.exe` and
+  `wine64-preloader`. The link between them is `SteamAppId` in the environment of the process that owns the stream, so
+  sessions also go by `steam_app_<id>` (see `SteamWindowNames`). Such names work in the config, too. Plain Wine doesn't
+  need this, since it calls windows like their `.exe`.
 - `deej.current` ignores `Initial` slider events (startup, config reload), as these don't come from someone moving a slider.
 - `$NIRI_SOCKET` is just the first socket to be tried, since the service can start before niri and outlive it.
 

@@ -6,9 +6,12 @@ import (
 	"io/ioutil"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGetCurrentWindowNamesFromNiri(t *testing.T) {
@@ -56,7 +59,7 @@ func TestGetCurrentWindowNamesFromNiri(t *testing.T) {
 		}
 	}()
 
-	names, titles, err := GetCurrentWindowNames()
+	groups, err := GetCurrentWindowNames()
 	if err != nil {
 		t.Fatalf("GetCurrentWindowNames: %v", err)
 	}
@@ -70,17 +73,35 @@ func TestGetCurrentWindowNamesFromNiri(t *testing.T) {
 		t.Error("niri request was not received")
 	}
 
-	foundAppID := false
-	for _, name := range names {
-		if name == "test-app" {
-			foundAppID = true
-		}
+	if len(groups) != 3 || len(groups[1]) == 0 ||
+		!reflect.DeepEqual(groups[0], []string{"test-app"}) ||
+		!reflect.DeepEqual(groups[2], []string{"Watch_Dogs 2"}) {
+		t.Errorf("groups = %q, want app_id, process names and title", groups)
 	}
-	if !foundAppID {
-		t.Errorf("expected app_id in process names, got %v", names)
+}
+
+func TestSteamWindowNames(t *testing.T) {
+	command := exec.Command("sleep", "10")
+	command.Env = []string{"PATH=/usr/bin", "SteamAppId=4247244285", "STEAM_COMPAT_APP_ID=4247244285", "SteamAppIdOther=1"}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
 	}
-	if len(titles) != 1 || titles[0] != "Watch_Dogs 2" {
-		t.Errorf("titles = %v, want just the window title", titles)
+	defer command.Wait()
+	defer command.Process.Kill()
+
+	// a process's environment can't be read until shortly after it starts
+	names := SteamWindowNames(command.Process.Pid)
+	for i := 0; i < 100 && len(names) == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+		names = SteamWindowNames(command.Process.Pid)
+	}
+
+	if !reflect.DeepEqual(names, []string{"steam_app_4247244285"}) {
+		t.Errorf("names = %q, want just the game's app_id", names)
+	}
+
+	if names := SteamWindowNames(0); len(names) != 0 {
+		t.Errorf("names without a process = %q, want none", names)
 	}
 }
 

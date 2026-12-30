@@ -66,9 +66,9 @@ processes = []
 failures = 0
 
 
-def start(*command, log, **kwargs):
+def start(*command, log, env={}, **kwargs):
     with open(f"{ROOT}/{log}.log", "a") as output:
-        process = subprocess.Popen(command, env=ENV, stdout=output, stderr=output, **kwargs)
+        process = subprocess.Popen(command, env={**ENV, **env}, stdout=output, stderr=output, **kwargs)
     processes.append(process)
     return process
 
@@ -92,13 +92,13 @@ def sink(name):
 
 def app(name):
     """Returns the volumes of an app's streams."""
-    streams = volumes("sink-inputs", lambda o: o["properties"].get("application.process.binary"))
-    return [volume for binary, volume in streams if binary == name]
+    streams = volumes("sink-inputs", lambda o: o["properties"].get("application.name"))
+    return [volume for app_name, volume in streams if app_name == name]
 
 
-def play(name):
-    properties = [f"--property=application.{p}={name}" for p in ("name", "process.binary")]
-    return start("pacat", "--playback", "--raw", *properties, "/dev/zero", log="pacat")
+def play(name, binary=None, env={}):
+    properties = [f"--property=application.name={name}", f"--property=application.process.binary={binary or name}"]
+    return start("pacat", "--playback", "--raw", *properties, "/dev/zero", log="pacat", env=env)
 
 
 def add_sink(name):
@@ -231,11 +231,24 @@ noise_reduction: low
     board.send("512|205|717|512|307")
     check("deej.current prefers app names over titles", lambda: (app("mygame"), app("spotify")), ([0.7], [0.3]))
 
+    # what Proton games look like, next to another Wine program
+    window.update(app_id="steam_app_42", title="My Game™ – DX12")
+    proton = play("MyGame-Win64-Shipping.exe", "wine64-preloader", {"SteamAppId": "42"})
+    wine = play("other.exe", "wine64-preloader")
+    time.sleep(0.8)
+    board.send("512|205|409|512|307")
+    check(
+        "deej.current finds Proton games",
+        lambda: (app("MyGame-Win64-Shipping.exe"), app("other.exe"), app("spotify")),
+        ([0.39], [1.0], [0.3]),
+    )
+    board.send("512|205|717|512|307")
+
     board.send("307|205|717")
     check("board with fewer sliders than the config", lambda: sink("A"), 0.3)
     board.send("512|205|717|512|307")
 
-    for process in (firefox, spotify, tauon, game, pulse):
+    for process in (firefox, spotify, tauon, game, proton, wine, pulse):
         process.terminate()
         process.wait()
     time.sleep(1)
