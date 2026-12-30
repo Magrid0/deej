@@ -18,7 +18,7 @@ webkit2gtk-4.0, which aren't all installed here.
 go vet -tags headless ./... && go test -tags headless -race ./...
 GOOS=windows go vet ./pkg/deej ./pkg/deej/cmd     # the shared code must keep compiling for Windows
 
-# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~20 s
+# end-to-end: real binary, private PipeWire, fake board, fake niri. safe to run at any time, takes ~61 s
 CGO_ENABLED=0 go build -buildvcs=false -tags headless -ldflags "-X main.buildType=local" -o deej-dev ./pkg/deej/cmd
 pkg/deej/scripts/linux/e2e-test.py ./deej-dev     # --keep keeps the logs, further arguments go to deej
 ```
@@ -165,6 +165,8 @@ echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-
 - Apps are recorded after their volume and mute. This happens on a separate connection that's only open while someone watches
   `levels`. Microphones are left out, since recording one turns on the desktop's microphone indicator. The recordings are called
   "monitor" so that DankMaterialShell ignores them.
+- PipeWire doesn't answer requests to record a paused (corked) app until it continues. So these are left out, and recordings are
+  started again if nothing arrives any more. After a timeout, the connection has to be closed to get rid of the recording.
 
 ### Window and widget
 

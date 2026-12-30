@@ -4,13 +4,14 @@ package deej
 
 import (
 	"errors"
+	"time"
 
 	"go.uber.org/zap"
 )
 
 type levelMeter struct{}
 
-func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
+func newLevelMeter(logger *zap.SugaredLogger, retryAt map[levelSource]time.Time) (*levelMeter, error) {
 	return nil, errors.New("not supported on this platform")
 }
 

@@ -488,6 +488,7 @@ func (c *controlServer) measureLevels() {
 
 	var meter *levelMeter
 	var lastAttempt time.Time
+	retryAt := map[levelSource]time.Time{}
 
 	stopMeter := func() {
 		if meter != nil {
@@ -522,7 +523,7 @@ func (c *controlServer) measureLevels() {
 			lastAttempt = time.Now()
 
 			var err error
-			if meter, err = newLevelMeter(c.logger); err != nil {
+			if meter, err = newLevelMeter(c.logger, retryAt); err != nil {
 				c.logger.Debugw("Failed to start measuring levels", "error", err)
 				meter = nil
 				continue

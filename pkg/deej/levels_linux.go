@@ -1,6 +1,7 @@
 package deej
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,6 +27,9 @@ type levelMeter struct {
 	// streams that record each source. only used by the goroutine that calls watch
 	streams map[levelSource]uint32
 
+	// sources that can't be recorded at the moment, and when to try again
+	retryAt map[levelSource]time.Time
+
 	lock       sync.Mutex
 	closed     bool
 	recordings map[uint32]*recording
@@ -42,9 +46,17 @@ const (
 
 	// suspended outputs stop sending anything
 	recordingMaxAge = 250 * time.Millisecond
+
+	// apps that stop sending anything are probably paused
+	recordingRestartAge = 500 * time.Millisecond
+
+	recordingRetryInterval   = 250 * time.Millisecond
+	recordingTimeoutInterval = 30 * time.Second
 )
 
-func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
+// newLevelMeter connects to PulseAudio. retryAt belongs to the meter, but should be
+// the same map for the next one, so that it doesn't run into the same problem again
+func newLevelMeter(logger *zap.SugaredLogger, retryAt map[levelSource]time.Time) (*levelMeter, error) {
 	client, conn, err := proto.Connect("")
 	if err != nil {
 		return nil, fmt.Errorf("establish PulseAudio connection: %w", err)
@@ -55,6 +67,7 @@ func newLevelMeter(logger *zap.SugaredLogger) (*levelMeter, error) {
 		client:     client,
 		conn:       conn,
 		streams:    map[levelSource]uint32{},
+		retryAt:    retryAt,
 		recordings: map[uint32]*recording{},
 	}
 	client.Callback = l.receive
@@ -78,11 +91,7 @@ func (l *levelMeter) receive(message interface{}) {
 		l.closed = true
 
 	case *proto.DataPacket:
-		stream, ok := l.recordings[message.StreamIndex]
-		if !ok {
-			stream = &recording{samples: make([]float32, spectrumSize), spectrum: newSpectrum()}
-			l.recordings[message.StreamIndex] = stream
-		}
+		stream := l.recording(message.StreamIndex)
 
 		for i := 0; i+bytesPerSample <= len(message.Data); i += bytesPerSample {
 			stream.samples = append(stream.samples, math.Float32frombits(binary.LittleEndian.Uint32(message.Data[i:])))
@@ -92,7 +101,22 @@ func (l *levelMeter) receive(message interface{}) {
 	}
 }
 
-// watch changes what's being measured
+// recording must be called with the lock held
+func (l *levelMeter) recording(index uint32) *recording {
+	stream, ok := l.recordings[index]
+	if !ok {
+		stream = &recording{
+			samples:  make([]float32, spectrumSize),
+			received: time.Now(),
+			spectrum: newSpectrum(),
+		}
+		l.recordings[index] = stream
+	}
+
+	return stream
+}
+
+// watch changes what's being measured. After an error, the meter must be closed
 func (l *levelMeter) watch(sources map[levelSource]bool) error {
 	l.lock.Lock()
 	closed := l.closed
@@ -103,7 +127,12 @@ func (l *levelMeter) watch(sources map[levelSource]bool) error {
 	}
 
 	for source, stream := range l.streams {
-		if sources[source] {
+		l.lock.Lock()
+		silence := time.Since(l.recording(stream).received)
+		l.lock.Unlock()
+
+		// recordings of paused apps don't continue when these do
+		if sources[source] && (source.isOutput || silence < recordingRestartAge) {
 			continue
 		}
 
@@ -116,18 +145,33 @@ func (l *levelMeter) watch(sources map[levelSource]bool) error {
 		l.lock.Unlock()
 	}
 
+	for source := range l.retryAt {
+		if !sources[source] {
+			delete(l.retryAt, source)
+		}
+	}
+
 	for source := range sources {
-		if _, ok := l.streams[source]; ok {
+		if _, ok := l.streams[source]; ok || time.Now().Before(l.retryAt[source]) {
 			continue
 		}
 
 		stream, err := l.record(source)
+		if errors.Is(err, context.DeadlineExceeded) {
+
+			// the recording might still get created, and only closing the connection gets rid of it.
+			// waiting for this again and again would also hold up all other sources
+			l.retryAt[source] = time.Now().Add(recordingTimeoutInterval)
+			return fmt.Errorf("record %v: %w", source, err)
+		}
 		if err != nil {
 
 			// it can disappear at any time
+			l.retryAt[source] = time.Now().Add(recordingRetryInterval)
 			l.logger.Debugw("Failed to measure level", "source", source, "error", err)
 			continue
 		}
+		delete(l.retryAt, source)
 		l.streams[source] = stream
 	}
 
@@ -141,6 +185,11 @@ func (l *levelMeter) record(source levelSource) (uint32, error) {
 		sinkInput := proto.GetSinkInputInfoReply{}
 		if err := l.client.Request(&proto.GetSinkInputInfo{SinkInputIndex: source.index}, &sinkInput); err != nil {
 			return 0, fmt.Errorf("get sink input: %w", err)
+		}
+
+		// PipeWire wouldn't answer until it continues
+		if sinkInput.Corked {
+			return 0, errors.New("paused")
 		}
 		sinkIndex, sinkInputIndex = sinkInput.SinkIndex, source.index
 	}

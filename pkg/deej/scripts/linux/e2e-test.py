@@ -4,11 +4,12 @@
 Runs a real deej binary against a private PipeWire instance (without access to
 actual audio devices), a fake board on a pseudoterminal, and a fake niri. It
 doesn't touch the user's audio, board, config or running deej, and takes about
-20 seconds.
+61 seconds.
 
 Usage: e2e-test.py [--keep] <deej binary> [deej arguments...]
 
-Requires pipewire, wireplumber, pipewire-pulse, pactl and pacat.
+Requires pipewire, wireplumber, pipewire-pulse, pactl and pacat. Pausing an app is
+only tested if mpv is installed.
 """
 
 import json
@@ -123,12 +124,29 @@ def play(name, binary=None, env={}):
     return start("pacat", "--playback", "--raw", *properties, "/dev/zero", log="pacat", env=env)
 
 
-def play_tone(name):
-    path = f"{ROOT}/tone"
+def play_tone(name, pulsing=False):
+    path = f"{ROOT}/pulsing-tone" if pulsing else f"{ROOT}/tone"
     with open(path, "wb") as f:
-        for i in range(44100 * 10):
-            f.write(struct.pack("<hh", *[int(16000 * math.sin(i / 16))] * 2))
+        for i in range(44100 * (30 if pulsing else 10)):
+            amplitude = 0 if pulsing and i // 4410 % 2 else 16000
+            f.write(struct.pack("<hh", *[int(amplitude * math.sin(i / 16))] * 2))
     return start("pacat", "--playback", "--raw", f"--property=application.name={name}", path, log="pacat")
+
+
+class PausablePlayer:
+    """Plays the last tone with mpv, since pacat can't pause."""
+
+    def __init__(self, name):
+        self.path = f"{ROOT}/mpv.sock"
+        raw = ["--demuxer=rawaudio", "--demuxer-rawaudio-rate=44100", "--demuxer-rawaudio-format=s16le"]
+        output = ["--ao=pulse", f"--audio-client-name={name}", f"--input-ipc-server={self.path}"]
+        self.process = start("mpv", "--no-config", "--no-terminal", "--loop", *output, *raw, f"{ROOT}/tone", log="mpv")
+
+    def pause(self, paused):
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(self.path)
+            connection.sendall((json.dumps({"command": ["set_property", "pause", paused]}) + "\n").encode())
+            connection.recv(200)
 
 
 def recordings():
@@ -162,6 +180,7 @@ class Client:
 
     def __init__(self, *topics):
         self.latest = {}
+        self.received = 0
         self.results = {}
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.connect(f"{RUNTIME}/deej.sock")
@@ -175,6 +194,7 @@ class Client:
                 self.results[message["id"]] = message["error"]
             else:
                 self.latest[message["type"]] = message
+                self.received += 1
 
     def send(self, **message):
         self.socket.sendall((json.dumps(message) + "\n").encode())
@@ -395,6 +415,40 @@ noise_reduction: low
     board.send("1023|0|0|512|307")
     check("no level at a volume of 0", loudest, [0, 0, 0, 0, 0])
     check("meters are recording", lambda: recordings() > 0, True)
+    if shutil.which("mpv"):
+        board.send("1023|1023|0|1023|307")
+        player = PausablePlayer("discord")
+
+        # levels are only sent if they change
+        pulsing_tone = play_tone("firefox", pulsing=True)
+        check("another app has a level", lambda: loudest()[3] > 0.8, True)
+        player.pause(True)
+        check("paused app has no level", lambda: loudest()[3], 0)
+        time.sleep(1.5)
+        before, count = recordings(), levels.received
+        time.sleep(2)
+        check("paused app doesn't slow down the others", lambda: levels.received - count > 25, True)
+        check("recordings don't pile up", lambda: recordings() <= before, True)
+        player.pause(False)
+        check("resumed app has a level", lambda: loudest()[3] > 0.8, True)
+
+        # it's paused before anyone starts watching now
+        player.pause(True)
+        levels.send(type="watch", topics=[])
+        check("meters stop while nobody's interested", recordings, 0)
+        levels.send(type="watch", topics=["levels"])
+        time.sleep(1.5)
+        count = levels.received
+        time.sleep(2)
+        check("app that was paused already doesn't slow down the others", lambda: levels.received - count > 25, True)
+        player.process.kill()
+        player.process.wait()
+        pulsing_tone.kill()
+        pulsing_tone.wait()
+        board.send("1023|0|0|512|307")
+    else:
+        print("SKIP  pausing apps, needs mpv")
+
     levels.socket.shutdown(socket.SHUT_RDWR)
     check("meters stop when nobody watches", recordings, 0)
     tone.kill()
