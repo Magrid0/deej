@@ -75,6 +75,30 @@ func resolveSerialPort(configured, wantVID, wantPID string) (string, error) {
 	return matches[0].path, nil
 }
 
+// listSerialPorts returns the ports that could be set explicitly
+func listSerialPorts() []serialPortInfo {
+	ports := []serialPortInfo{}
+
+	devices, err := findUSBSerialDevices()
+	if err != nil {
+		return ports
+	}
+
+	for _, device := range devices {
+		port := serialPortInfo{Path: device.path, Name: device.name}
+		if device.byID != "" {
+			port.Path = device.byID
+		}
+		if device.product != "" {
+			port.Name = fmt.Sprintf("%s (%s)", device.product, device.name)
+		}
+
+		ports = append(ports, port)
+	}
+
+	return ports
+}
+
 func findUSBSerialDevices() ([]usbSerialDevice, error) {
 	entries, err := ioutil.ReadDir("/sys/class/tty")
 	if err != nil {

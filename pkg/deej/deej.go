@@ -24,6 +24,7 @@ type Deej struct {
 	config   *CanonicalConfig
 	serial   *SerialIO
 	sessions *sessionMap
+	control  *controlServer
 
 	stopChannel chan bool
 	version     string
@@ -75,6 +76,8 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 	}
 
 	d.sessions = sessions
+	d.control = newControlServer(d, logger)
+	config.onLoad = d.control.configChanged
 
 	logger.Debug("Created deej instance")
 
@@ -137,6 +140,8 @@ func (d *Deej) setupInterruptHandler() {
 func (d *Deej) run() {
 	d.logger.Info("Run loop starting")
 
+	d.control.start()
+
 	// watch the config file for changes
 	go d.config.WatchConfigFileChanges()
 
@@ -165,6 +170,7 @@ func (d *Deej) signalStop() {
 func (d *Deej) stop() error {
 	d.logger.Info("Stopping")
 
+	d.control.close()
 	d.config.StopWatchingConfigFile()
 	d.serial.Stop()
 

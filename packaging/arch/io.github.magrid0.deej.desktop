@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=deej
+GenericName=Volume Mixer
+Comment=See your board and choose what its knobs control
+Exec=deej-gui
+Icon=io.github.magrid0.deej
+Categories=AudioVideo;Audio;Mixer;
+Keywords=volume;knob;slider;sound;arduino;
+StartupNotify=true

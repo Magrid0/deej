@@ -1,7 +1,8 @@
 # AGENTS.md
 
 deej is a hardware volume mixer: an Arduino with sliders sends their positions over USB serial, and this Go program
-applies them to app volumes. This is a fork of [omriharel/deej](https://github.com/omriharel/deej) that improves Linux
+applies them to app volumes. A GTK window and a DankMaterialShell widget show the board live, and the window changes
+settings. This is a fork of [omriharel/deej](https://github.com/omriharel/deej) that improves Linux
 support, mainly for a headless setup on Arch with PipeWire and the niri compositor. Work happens on the
 `linux-autodetect-current-window` branch; `master` follows upstream.
 
@@ -38,12 +39,14 @@ systemctl --user start deej.service
 
 ## Code map
 
-Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
+The daemon is in `pkg/deej`, with the entry point in `cmd/main.go`. The UIs are in `gui`.
 
 | File | Purpose |
 | --- | --- |
 | `deej.go` | Creates, starts and stops everything |
 | `config.go`, `slider_map.go` | Config loading, file watching, slider to target mapping |
+| `config_save.go` | Changes settings in the config file while keeping everything else in it |
+| `control.go` | Socket for the UIs: live state, changing settings |
 | `serial.go` | Connects and reconnects to the board, parses its lines, emits slider events |
 | `serial_port_linux.go` | Finds the board for `com_port: auto` through sysfs |
 | `serial_open_linux.go`, `serial_open_other.go` | Opens the port |
@@ -51,6 +54,8 @@ Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
 | `session_finder_linux.go`, `session_linux.go` | PulseAudio protocol: listing sessions, change events, volumes |
 | `util/util_linux.go` | niri IPC for `deej.current`, process names |
 | `*_windows.go`, `tray.go` | Upstream's Windows and tray support. Not tested in this fork |
+| `gui/deej-gui`, `gui/deej_gui/` | Settings window: `client.py` (socket), `board.py` (drawing), `targets.py` (names, icons), `window.py` |
+| `gui/dms-plugin/` | DankMaterialShell bar widget, view-only |
 
 ## How it works, and why
 
@@ -73,8 +78,9 @@ Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
   kept in `pendingVolumes` and applied when the session appears. This is also what sets the volumes after logging in,
   when deej starts before PipeWire has any devices.
 - PipeWire sets a new stream's initial volume shortly *after* announcing it, undoing what deej has just set. That's why
-  pending volumes get checked for another 2 seconds (`sessionSettleTime`). After that, deej leaves the volume alone until
-  the slider moves, so it doesn't fight with other volume controls.
+  volumes get checked for another 2 seconds (`sessionSettleTime`), also if the session was there already when the slider
+  moved, because it could be brand new. After that, deej leaves the volume alone until the slider moves, so it doesn't
+  fight with other volume controls.
 - PulseAudio events trigger refreshes, except those about volume changes: deej causes these itself. When the connection is
   lost, refreshing reconnects, and gets retried every second. Refreshing on slider moves (every 45 s, or if a target isn't
   found) is mostly there for Windows, which has no events.
@@ -106,12 +112,55 @@ Everything is in `pkg/deej`, with the entry point in `cmd/main.go`.
   `sliderMapping()`, `sliderBehavior()`).
 - The directory is watched rather than the file, so that saving by replacing the file and symlinks work.
 
+- Saving from the window edits the parsed YAML nodes of a freshly read file, so comments, unknown keys and manual changes
+  survive. The encoder drops empty lines, which `restoreEmptyLines` puts back. The previous version is kept in
+  `config.yaml.bak`. The change is applied by the same file watcher as manual edits, just without a notification.
+- Only changes to settings that affect volumes make the sliders apply again (`behavior`), so renaming one is harmless.
+
+### Control socket
+
+`$XDG_RUNTIME_DIR/deej.sock`, only accessible to the user. One JSON object per line. deej has the serial port open
+exclusively, so this is the only way for UIs to see the board. It's optional: deej works the same if it can't be created.
+
+| Direction | `type` | Content |
+| --- | --- | --- |
+| to deej | `watch` | `topics`: which of the messages below to get, replacing the previous choice. Sends the latest ones right away |
+| to deej | `set` | `settings`: only what changes, see `configSettings`. Empty values remove a slider's setting |
+| to UI | `result` | Answer to both, with the request's `id` and an `error` (empty if it worked) |
+| to UI | `board` | `connected`, `port`, `problem`, available `ports`, deej's `version` |
+| to UI | `config` | `sliders` (targets, name, color), `invert_sliders`, `noise_reduction`, `com_port` |
+| to UI | `positions` | `raw` (0-1023, before noise reduction) and `values` (resulting volumes) |
+| to UI | `apps` | `apps` that are playing, and `targets`: which apps each configured target refers to now |
+
+```sh
+# needs socat
+echo '{"type": "watch", "topics": ["board", "positions"]}' | socat -t 10 - UNIX-CONNECT:$XDG_RUNTIME_DIR/deej.sock
+```
+
+- Each client has at most one unsent message per topic, and newer ones replace it. A stuck UI never blocks deej.
+- Session state still belongs to `sessionMap.run`. The control server asks it for a description 10 times per second, but
+  only while someone watches `apps`.
+- `Describe` suggests the target for an app: its binary, or its application name if the binary is shared by many
+  (`wine64-preloader`, `electron`).
+
+### Window and widget
+
+- The board is drawn after the maintainer's: a grey junction box with three knobs above two. The positions are in
+  `FIVE_KNOBS`; other numbers of sliders get plain rows. A full turn is assumed to be 300 degrees.
+- The window saves every change immediately and offers to undo it. Adding an app that's on another knob moves it, since two
+  knobs for the same app would fight each other.
+- The widget only watches `board` until its popup opens.
+- To try changes: `gui/deej-gui` uses the code next to it and connects to the running deej. For the widget, link
+  `gui/dms-plugin` to `~/.config/DankMaterialShell/plugins/deej`, and remove that link afterwards.
+
 ### Logging
 
 `buildType` (set through `-ldflags`) decides: `dev` or nothing is debug level with colors and stack traces, `release` logs
 to `logs/`, and anything else (`arch`, `headless`, `local`) is info level for the journal. `--verbose` adds debug logs.
 
 ## Slider config
+
+Normally changed with the window (`deej-gui`). In the file:
 
 ```yaml
 slider_mapping:       # numbers start at 0
@@ -150,6 +199,9 @@ systemctl --user restart deej.service
 | `/usr/bin/deej` | Launcher, creates `~/.config/deej/config.yaml` if it's missing |
 | `/usr/lib/deej/deej` | The actual binary |
 | `/usr/lib/systemd/user/deej.service` | User service |
+| `/usr/bin/deej-gui`, `/usr/lib/deej/gui` | Settings window. Its GTK dependencies are optional |
+| `/usr/share/applications/io.github.magrid0.deej.desktop` | Its launcher entry |
+| `/etc/xdg/quickshell/dms-plugins/deej` | Widget, in DankMaterialShell's directory for system plugins |
 | `/usr/share/deej/config.yaml` | Default config. Upgrading or removing the package never touches the user's |
 
 The service is deliberately not `PartOf=graphical-session.target`: it's started by `default.target`, so it would be stopped
@@ -168,6 +220,7 @@ niri msg focused-window
 
 - *"Can't connect to the board"* is logged once per reason, not for every attempt. "device or resource busy" means another
   program (or another deej) has the port open exclusively.
+- *Is a knob working?* `deej-gui` shows its raw value live.
 - *A slider does nothing*: compare the target's name to what `pactl` says while the app is playing.
 
 ## The maintainer's machine

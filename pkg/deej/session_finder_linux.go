@@ -281,6 +281,7 @@ func (sf *paSessionFinder) enumerateAndAddSessions(sessions *[]Session) error {
 			info.SinkInputIndex,
 			info.Channels,
 			processName,
+			appNameString,
 			aliases)
 
 		// add it to our slice

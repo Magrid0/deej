@@ -11,6 +11,10 @@ makedepends=('git' 'go')
 optdepends=(
     'pipewire-pulse: PulseAudio-compatible server (recommended)'
     'pulseaudio: alternative PulseAudio server'
+    'gtk4: settings window'
+    'libadwaita: settings window'
+    'python-gobject: settings window'
+    'dux-shell: bar widget'
 )
 provides=('deej')
 conflicts=('deej')
@@ -51,4 +55,14 @@ package() {
     install -Dm644 "$srcdir/$pkgname/packaging/arch/deej.service" "$pkgdir/usr/lib/systemd/user/deej.service"
     install -Dm644 "$srcdir/$pkgname/config.yaml" "$pkgdir/usr/share/deej/config.yaml"
     install -Dm644 "$srcdir/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    # settings window
+    install -Dm755 "$srcdir/$pkgname/gui/deej-gui" "$pkgdir/usr/bin/deej-gui"
+    install -Dm644 -t "$pkgdir/usr/lib/deej/gui/deej_gui" "$srcdir/$pkgname"/gui/deej_gui/*.py
+    install -Dm644 -t "$pkgdir/usr/share/applications" "$srcdir/$pkgname/packaging/arch/io.github.magrid0.deej.desktop"
+    install -Dm644 "$srcdir/$pkgname/assets/logo.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.magrid0.deej.svg"
+
+    # DankMaterialShell widget
+    install -Dm644 -t "$pkgdir/etc/xdg/quickshell/dms-plugins/deej" "$srcdir/$pkgname"/gui/dms-plugin/*
 }

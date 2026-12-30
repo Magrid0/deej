@@ -112,8 +112,11 @@ func (sio *SerialIO) run() {
 				sio.logger.Warnw("Can't connect to the board, will keep trying", "error", err)
 				lastProblem = problem
 			}
+
+			sio.deej.control.setBoard(false, "", err.Error())
 		} else {
 			sio.logger.Infow("Connected", "comPort", port)
+			sio.deej.control.setBoard(true, port, "")
 			lastProblem = ""
 			delay = minReconnectDelay
 
@@ -122,6 +125,7 @@ func (sio *SerialIO) run() {
 
 			if !sio.isStopping() {
 				sio.logger.Warnw("Serial connection lost, will retry", "comPort", port, "error", err)
+				sio.deej.control.setBoard(false, "", err.Error())
 			}
 		}
 
@@ -380,6 +384,7 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 		}
 	}
 
+	sio.deej.control.setPositions(values, sio.currentSliderPercentValues)
 	sio.stateMu.Unlock()
 
 	// deliver move events if there are any, towards all potential consumers

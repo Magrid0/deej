@@ -3,10 +3,14 @@ package deej
 import (
 	"fmt"
 	"math"
+	"regexp"
+	"strings"
 
 	"go.uber.org/zap"
 
 	"github.com/jfreymuth/pulse/proto"
+
+	"github.com/omriharel/deej/pkg/deej/util"
 )
 
 // normal PulseAudio volume (100%)
@@ -16,6 +20,7 @@ type paSession struct {
 	baseSession
 
 	processName string
+	appName     string
 	aliases     []string
 
 	client *proto.Client
@@ -49,6 +54,7 @@ func newPASession(
 	sinkInputIndex uint32,
 	sinkInputChannels byte,
 	processName string,
+	appName string,
 	aliases []string,
 ) *paSession {
 
@@ -59,6 +65,7 @@ func newPASession(
 	}
 
 	s.processName = processName
+	s.appName = appName
 	s.aliases = aliases
 	s.name = processName
 	s.humanReadableDesc = processName
@@ -147,6 +154,23 @@ func (s *paSession) IsStale() bool {
 
 func (s *paSession) Aliases() []string {
 	return s.aliases
+}
+
+// these run all kinds of apps, so their name says nothing about which one it is
+var genericProcessPattern = regexp.MustCompile(`^(wine(64)?(-preloader)?|electron\d*|python[\d.]*|java|gjs|mono)$`)
+
+func (s *paSession) Describe() (string, string) {
+	if s.appName != "" && genericProcessPattern.MatchString(s.Key()) {
+		return strings.TrimSuffix(s.appName, ".exe"), s.appName
+	}
+
+	// usually the same name but nicer, e.g. "Firefox" instead of "firefox". it can
+	// also be something else though, such as "WEBRTC VoiceEngine" for Discord
+	if util.NormalizeName(s.appName) == util.NormalizeName(s.processName) {
+		return s.appName, s.Key()
+	}
+
+	return s.processName, s.Key()
 }
 
 func (s *paSession) Release() {

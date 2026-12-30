@@ -108,6 +108,7 @@ func TestHandleSliderMoveEventAdjustsEveryTargetOnOneSlider(t *testing.T) {
 			"discord": {discord},
 		},
 		sessionFinder:      &fakeSessionFinder{},
+		pendingVolumes:     map[string]*pendingVolume{},
 		lastSessionRefresh: time.Now(),
 	}
 
@@ -211,6 +212,41 @@ func TestVolumeIsAppliedOnceAppStartsPlaying(t *testing.T) {
 
 	if tauon.volume != 0.8 {
 		t.Fatalf("tauon volume = %v, want it left alone at 0.8", tauon.volume)
+	}
+}
+
+func TestInitialVolumeSetAfterSliderMoveIsUndone(t *testing.T) {
+	game := &fakeSession{baseSession: baseSession{name: "game"}}
+
+	config := &CanonicalConfig{SliderMapping: newSliderMap()}
+	config.SliderMapping.set(0, []string{"game"})
+
+	m := &sessionMap{
+		deej:               &Deej{config: config},
+		logger:             zap.NewNop().Sugar(),
+		m:                  map[string][]Session{"game": {game}},
+		sessionFinder:      &fakeSessionFinder{},
+		pendingVolumes:     map[string]*pendingVolume{},
+		lastSessionRefresh: time.Now(),
+	}
+
+	// the session is there already, but PipeWire is about to set its initial volume
+	m.handleSliderMoveEvent(SliderMoveEvent{SliderID: 0, PercentValue: 0.3})
+	game.volume = 1
+	m.applyPendingVolumes()
+
+	if game.volume != 0.3 {
+		t.Fatalf("got volume %v, want 0.3", game.volume)
+	}
+
+	// later changes are made by someone else
+	m.pendingVolumes["game"].settledAt = time.Now().Add(-time.Second)
+	m.applyPendingVolumes()
+	game.volume = 0.8
+	m.applyPendingVolumes()
+
+	if game.volume != 0.8 {
+		t.Fatalf("got volume %v, want it to be left alone at 0.8", game.volume)
 	}
 }
 

@@ -33,9 +33,10 @@ type sessionMap struct {
 	// while it's playing something, so its slider can easily move before it does
 	pendingVolumes map[string]*pendingVolume
 
-	refreshRequests chan struct{}
-	stop            chan struct{}
-	stopped         chan struct{}
+	refreshRequests  chan struct{}
+	describeRequests chan struct{}
+	stop             chan struct{}
+	stopped          chan struct{}
 }
 
 type pendingVolume struct {
@@ -92,15 +93,16 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 	logger = logger.Named("sessions")
 
 	m := &sessionMap{
-		deej:            deej,
-		logger:          logger,
-		m:               make(map[string][]Session),
-		aliases:         make(map[string][]Session),
-		sessionFinder:   sessionFinder,
-		pendingVolumes:  make(map[string]*pendingVolume),
-		refreshRequests: make(chan struct{}, 1),
-		stop:            make(chan struct{}),
-		stopped:         make(chan struct{}),
+		deej:             deej,
+		logger:           logger,
+		m:                make(map[string][]Session),
+		aliases:          make(map[string][]Session),
+		sessionFinder:    sessionFinder,
+		pendingVolumes:   make(map[string]*pendingVolume),
+		refreshRequests:  make(chan struct{}, 1),
+		describeRequests: make(chan struct{}, 1),
+		stop:             make(chan struct{}),
+		stopped:          make(chan struct{}),
 	}
 
 	logger.Debug("Created session map instance")
@@ -168,6 +170,9 @@ func (m *sessionMap) run(configReloads <-chan bool, sliderMoves <-chan SliderMov
 		case <-m.refreshRequests:
 			m.refreshSessions(true)
 
+		case <-m.describeRequests:
+			m.deej.control.setApps(m.describe())
+
 		case <-retry:
 			retry = nil
 			m.refreshSessions(true)
@@ -179,6 +184,14 @@ func (m *sessionMap) run(configReloads <-chan bool, sliderMoves <-chan SliderMov
 func (m *sessionMap) requestRefresh() {
 	select {
 	case m.refreshRequests <- struct{}{}:
+	default:
+	}
+}
+
+// requestDescription asks to report all sessions to the control server soon. It can be called from any goroutine
+func (m *sessionMap) requestDescription() {
+	select {
+	case m.describeRequests <- struct{}{}:
 	default:
 	}
 }
@@ -393,13 +406,14 @@ func (m *sessionMap) moveTargetVolume(target string, volume float32) (bool, erro
 	}
 
 	target = strings.ToLower(target)
-	pending, isPending := m.pendingVolumes[target]
+	pending := &pendingVolume{volume: volume}
 
-	if !found || err != nil {
-		m.pendingVolumes[target] = &pendingVolume{volume: volume}
-	} else if isPending {
-		pending.volume = volume
+	// this session could be so new that its initial volume is yet to be set, which would undo this
+	if found && err == nil {
+		pending.settledAt = time.Now().Add(sessionSettleTime)
 	}
+
+	m.pendingVolumes[target] = pending
 
 	return found, err
 }

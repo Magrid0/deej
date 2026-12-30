@@ -1,0 +1,516 @@
+package deej
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/omriharel/deej/pkg/deej/util"
+)
+
+// controlServer lets local programs, such as deej's window and widget, see what
+// deej is doing and change its settings. They connect to a unix socket and
+// exchange JSON objects, one per line. See AGENTS.md for the messages.
+//
+// Everything here is nil-safe, since it's not available everywhere
+type controlServer struct {
+	deej   *Deej
+	logger *zap.SugaredLogger
+
+	path     string
+	listener net.Listener
+	stop     chan struct{}
+
+	lock    sync.Mutex
+	clients map[*controlClient]bool
+
+	// the last message of every topic, for clients that start watching it
+	latest map[string][]byte
+
+	board     boardMessage
+	positions positionsMessage
+}
+
+type controlClient struct {
+	conn   net.Conn
+	topics map[string]bool
+
+	// messages to be sent. a newer message replaces an older one with the same
+	// topic, so clients that can't keep up just miss some, and never slow us down
+	pending map[string][]byte
+	replies [][]byte
+	wake    chan struct{}
+}
+
+const (
+	controlSocketName = "deej.sock"
+
+	topicBoard     = "board"
+	topicConfig    = "config"
+	topicPositions = "positions"
+	topicApps      = "apps"
+
+	// only while someone's watching
+	appsUpdateInterval = 100 * time.Millisecond
+
+	controlWriteTimeout = 5 * time.Second
+	maxControlReplies   = 32
+	maxControlRequest   = 64 * 1024
+)
+
+type boardMessage struct {
+	Type      string           `json:"type"`
+	Version   string           `json:"version"`
+	Connected bool             `json:"connected"`
+	Port      string           `json:"port"`
+	Problem   string           `json:"problem"`
+	Ports     []serialPortInfo `json:"ports"`
+}
+
+type serialPortInfo struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
+type positionsMessage struct {
+	Type   string    `json:"type"`
+	Raw    []int     `json:"raw"`    // straight from the board
+	Values []float32 `json:"values"` // the volumes resulting from them
+}
+
+type configMessage struct {
+	Type           string                 `json:"type"`
+	Sliders        map[int]sliderSettings `json:"sliders"`
+	InvertSliders  bool                   `json:"invert_sliders"`
+	NoiseReduction string                 `json:"noise_reduction"`
+	COMPort        string                 `json:"com_port"`
+}
+
+type sliderSettings struct {
+	Targets []string `json:"targets"`
+	Name    string   `json:"name"`
+	Color   string   `json:"color"`
+}
+
+type appsMessage struct {
+	Type string `json:"type"`
+
+	// everything that's playing at the moment
+	Apps []appInfo `json:"apps"`
+
+	// what each target from the config refers to at the moment
+	Targets map[string][]appInfo `json:"targets"`
+}
+
+type appInfo struct {
+	Name   string  `json:"name"`
+	Target string  `json:"target"` // what to put in the config for it
+	Volume float32 `json:"volume"`
+}
+
+type controlRequest struct {
+	Type     string         `json:"type"`
+	ID       int            `json:"id"`
+	Topics   []string       `json:"topics"`   // for "watch"
+	Settings configSettings `json:"settings"` // for "set"
+}
+
+type resultMessage struct {
+	Type  string `json:"type"`
+	ID    int    `json:"id"`
+	Error string `json:"error"`
+}
+
+func newControlServer(deej *Deej, logger *zap.SugaredLogger) *controlServer {
+	return &controlServer{
+		deej:    deej,
+		logger:  logger.Named("control"),
+		stop:    make(chan struct{}),
+		clients: map[*controlClient]bool{},
+		latest:  map[string][]byte{},
+	}
+}
+
+// start begins listening for clients. deej works just fine without this, so
+// problems only get logged
+func (c *controlServer) start() {
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" {
+		c.logger.Debug("Not listening for clients, XDG_RUNTIME_DIR isn't set")
+		return
+	}
+
+	path := filepath.Join(runtimeDir, controlSocketName)
+
+	// a crash leaves the socket behind, but don't take it away from another running deej
+	if conn, err := net.Dial("unix", path); err == nil {
+		conn.Close()
+		c.logger.Warnw("Another deej is already listening for clients", "path", path)
+		return
+	}
+	os.Remove(path)
+
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		c.logger.Warnw("Failed to listen for clients", "error", err)
+		return
+	}
+
+	if err := os.Chmod(path, 0600); err != nil {
+		c.logger.Warnw("Failed to restrict access to socket", "error", err)
+		listener.Close()
+		return
+	}
+
+	c.listener = listener
+	c.configChanged()
+	c.setBoard(false, "", "")
+
+	go c.accept()
+	go c.requestAppUpdates()
+
+	c.logger.Debugw("Listening for clients", "path", path)
+}
+
+func (c *controlServer) close() {
+	if c == nil || c.listener == nil {
+		return
+	}
+
+	close(c.stop)
+
+	// this also removes the socket
+	c.listener.Close()
+}
+
+func (c *controlServer) accept() {
+	for {
+		conn, err := c.listener.Accept()
+		if err != nil {
+			select {
+			case <-c.stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
+
+		client := &controlClient{
+			conn:    conn,
+			topics:  map[string]bool{},
+			pending: map[string][]byte{},
+			wake:    make(chan struct{}, 1),
+		}
+
+		c.lock.Lock()
+		c.clients[client] = true
+		c.lock.Unlock()
+
+		done := make(chan struct{})
+		go c.send(client, done)
+		go func() {
+			c.receive(client)
+
+			c.lock.Lock()
+			delete(c.clients, client)
+			c.lock.Unlock()
+
+			close(done)
+			conn.Close()
+		}()
+	}
+}
+
+func (c *controlServer) send(client *controlClient, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-client.wake:
+		}
+
+		c.lock.Lock()
+		messages := client.replies
+		for _, message := range client.pending {
+			messages = append(messages, message)
+		}
+		client.replies = nil
+		client.pending = map[string][]byte{}
+		c.lock.Unlock()
+
+		client.conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
+		if _, err := client.conn.Write(bytes.Join(messages, nil)); err != nil {
+
+			// makes receive return as well
+			client.conn.Close()
+			return
+		}
+	}
+}
+
+func (c *controlServer) receive(client *controlClient) {
+	scanner := bufio.NewScanner(client.conn)
+	scanner.Buffer(nil, maxControlRequest)
+
+	for scanner.Scan() {
+		request := controlRequest{}
+		result := resultMessage{Type: "result"}
+
+		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+			result.Error = fmt.Sprintf("invalid request: %v", err)
+		} else {
+			result.ID = request.ID
+
+			if err := c.handle(client, request); err != nil {
+				result.Error = err.Error()
+			}
+		}
+
+		c.lock.Lock()
+		if len(client.replies) < maxControlReplies {
+			client.replies = append(client.replies, encodeMessage(result))
+		}
+		client.notify()
+		c.lock.Unlock()
+	}
+}
+
+func (c *controlServer) handle(client *controlClient, request controlRequest) error {
+	switch request.Type {
+	case "watch":
+		c.refreshPorts()
+
+		c.lock.Lock()
+		defer c.lock.Unlock()
+
+		client.topics = map[string]bool{}
+		for _, topic := range request.Topics {
+			client.topics[topic] = true
+
+			if message, ok := c.latest[topic]; ok {
+				client.pending[topic] = message
+			}
+		}
+
+		return nil
+
+	case "set":
+		if err := c.deej.config.save(request.Settings); err != nil {
+			c.logger.Warnw("Failed to save settings", "error", err)
+			return err
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("unknown request type %q", request.Type)
+}
+
+// notify makes sure that pending messages get sent. The server's lock must be held
+func (client *controlClient) notify() {
+	select {
+	case client.wake <- struct{}{}:
+	default:
+	}
+}
+
+func encodeMessage(message interface{}) []byte {
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		panic(fmt.Errorf("encode %T: %w", message, err)) // these are all our own types
+	}
+
+	return append(encoded, '\n')
+}
+
+// publish sends a message to everyone who's watching its topic, unless nothing
+// changed. The lock must be held
+func (c *controlServer) publish(topic string, message interface{}) {
+	encoded := encodeMessage(message)
+	if bytes.Equal(encoded, c.latest[topic]) {
+		return
+	}
+
+	c.latest[topic] = encoded
+
+	for client := range c.clients {
+		if client.topics[topic] {
+			client.pending[topic] = encoded
+			client.notify()
+		}
+	}
+}
+
+func (c *controlServer) isWatched(topic string) bool {
+	for client := range c.clients {
+		if client.topics[topic] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// setBoard reports whether the board is connected, and if it isn't, why
+func (c *controlServer) setBoard(connected bool, port string, problem string) {
+	if c == nil {
+		return
+	}
+
+	ports := listSerialPorts()
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.board = boardMessage{
+		Type:      topicBoard,
+		Version:   c.deej.version,
+		Connected: connected,
+		Port:      port,
+		Problem:   problem,
+		Ports:     ports,
+	}
+	c.publish(topicBoard, c.board)
+}
+
+func (c *controlServer) refreshPorts() {
+	ports := listSerialPorts()
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.board.Ports = ports
+	c.publish(topicBoard, c.board)
+}
+
+// setPositions reports what the board has sent. This is called for every single
+// line, so it needs to be quick
+func (c *controlServer) setPositions(raw []int, values []float32) {
+	if c == nil {
+		return
+	}
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	if reflect.DeepEqual(raw, c.positions.Raw) && reflect.DeepEqual(values, c.positions.Values) {
+		return
+	}
+
+	c.positions = positionsMessage{
+		Type:   topicPositions,
+		Raw:    raw,
+		Values: append([]float32{}, values...),
+	}
+	c.publish(topicPositions, c.positions)
+}
+
+func (c *controlServer) configChanged() {
+	if c == nil {
+		return
+	}
+
+	message := c.deej.config.describe()
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.publish(topicConfig, message)
+}
+
+func (c *controlServer) setApps(message appsMessage) {
+	if c == nil {
+		return
+	}
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.publish(topicApps, message)
+}
+
+// requestAppUpdates keeps the list of apps up to date while someone's watching
+// it. Volumes change for many reasons, and so does the focused window, so this
+// just asks for them regularly
+func (c *controlServer) requestAppUpdates() {
+	ticker := time.NewTicker(appsUpdateInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-ticker.C:
+			c.lock.Lock()
+			watched := c.isWatched(topicApps)
+			c.lock.Unlock()
+
+			if watched {
+				c.deej.sessions.requestDescription()
+			}
+		}
+	}
+}
+
+// describe lists what's playing, and what the targets from the config refer to
+func (m *sessionMap) describe() appsMessage {
+	message := appsMessage{
+		Type:    topicApps,
+		Apps:    []appInfo{},
+		Targets: map[string][]appInfo{},
+	}
+
+	allSessions := []Session{}
+	for _, sessions := range m.m {
+		for _, session := range sessions {
+			if _, ok := session.(sessionDescriber); ok {
+				allSessions = append(allSessions, session)
+			}
+		}
+	}
+	message.Apps = describeSessions(allSessions)
+
+	m.deej.config.sliderMapping().iterate(func(sliderIdx int, targets []string) {
+		for _, target := range targets {
+			message.Targets[target] = describeSessions(m.sessionsForTarget(target))
+		}
+	})
+
+	return message
+}
+
+func describeSessions(sessions []Session) []appInfo {
+	apps := []appInfo{}
+	seen := map[string]bool{}
+
+	for _, session := range sessions {
+		app := appInfo{Name: session.Key(), Target: session.Key()}
+		if describer, ok := session.(sessionDescriber); ok {
+			app.Name, app.Target = describer.Describe()
+		}
+
+		// apps often have several streams, but deej treats them as one
+		if key := util.NormalizeName(app.Target); !seen[key] {
+			seen[key] = true
+			app.Volume = session.GetVolume()
+			apps = append(apps, app)
+		}
+	}
+
+	sort.Slice(apps, func(i, j int) bool {
+		return strings.ToLower(apps[i].Name) < strings.ToLower(apps[j].Name)
+	})
+
+	return apps
+}

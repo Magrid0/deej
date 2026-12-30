@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -32,6 +33,19 @@ type CanonicalConfig struct {
 	InvertSliders bool
 
 	NoiseReductionLevel string
+
+	// only used for showing the sliders to the user
+	SliderNames  map[int]string
+	SliderColors map[int]string
+
+	// called whenever the config has been (re)loaded
+	onLoad func()
+
+	// serializes changes to the config file made by us
+	saveLock sync.Mutex
+
+	// set if we've changed the config file ourselves, so there's no need to notify the user about it. guarded by lock
+	savedByUs bool
 
 	logger             *zap.SugaredLogger
 	notifier           Notifier
@@ -71,6 +85,8 @@ const (
 	configKeyUSBVID              = "usb_vid"
 	configKeyUSBPID              = "usb_pid"
 	configKeyNoiseReductionLevel = "noise_reduction"
+	configKeySliderNames         = "slider_names"
+	configKeySliderColors        = "slider_colors"
 
 	defaultBaudRate = 9600
 )
@@ -177,6 +193,10 @@ func (cc *CanonicalConfig) Load() error {
 		"connectionInfo", cc.ConnectionInfo,
 		"invertSliders", cc.InvertSliders)
 
+	if cc.onLoad != nil {
+		cc.onLoad()
+	}
+
 	return nil
 }
 
@@ -260,13 +280,24 @@ func (cc *CanonicalConfig) WatchConfigFileChanges() {
 			cc.logger.Debug("Config file modified, attempting reload")
 			watchConfigFile()
 
+			previousBehavior := cc.behavior()
+			savedByUs := cc.wasSavedByUs()
+
 			if err := cc.Load(); err != nil {
 				cc.logger.Warnw("Failed to reload config file", "error", err)
 				continue
 			}
 
 			cc.logger.Info("Reloaded config successfully")
-			cc.onConfigReloaded()
+
+			// this makes all sliders apply their volume again, so don't do it for e.g. a new slider name
+			if !reflect.DeepEqual(previousBehavior, cc.behavior()) {
+				cc.onConfigReloaded()
+			}
+
+			if savedByUs {
+				continue
+			}
 
 			// last, since showing a notification can take a while
 			cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
@@ -281,6 +312,24 @@ func (cc *CanonicalConfig) WatchConfigFileChanges() {
 // StopWatchingConfigFile signals our filesystem watcher to stop. It should only be called once
 func (cc *CanonicalConfig) StopWatchingConfigFile() {
 	close(cc.stopWatcherChannel)
+}
+
+// behavior returns every setting that affects what deej does
+func (cc *CanonicalConfig) behavior() interface{} {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+
+	return []interface{}{cc.SliderMapping.m, cc.ConnectionInfo, cc.InvertSliders, cc.NoiseReductionLevel}
+}
+
+func (cc *CanonicalConfig) wasSavedByUs() bool {
+	cc.lock.Lock()
+	defer cc.lock.Unlock()
+
+	savedByUs := cc.savedByUs
+	cc.savedByUs = false
+
+	return savedByUs
 }
 
 func (cc *CanonicalConfig) connection() connectionInfo {
@@ -341,9 +390,24 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
 
+	cc.SliderNames = cc.sliderStrings(configKeySliderNames)
+	cc.SliderColors = cc.sliderStrings(configKeySliderColors)
+
 	cc.logger.Debug("Populated config fields from vipers")
 
 	return nil
+}
+
+func (cc *CanonicalConfig) sliderStrings(key string) map[int]string {
+	values := map[int]string{}
+
+	for sliderIdxString, value := range cc.userConfig.GetStringMapString(key) {
+		if sliderIdx, ok := parseSliderIndex(sliderIdxString); ok && value != "" {
+			values[sliderIdx] = value
+		}
+	}
+
+	return values
 }
 
 func parseSliderIndex(value string) (int, bool) {

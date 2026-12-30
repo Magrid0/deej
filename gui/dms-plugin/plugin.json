@@ -1,0 +1,13 @@
+{
+    "id": "deej",
+    "name": "deej",
+    "description": "Shows the knobs of your deej volume mixer, live",
+    "version": "1.0.0",
+    "requires_dms": ">=2.2.0",
+    "author": "Magrid0",
+    "type": "widget",
+    "capabilities": ["dankbar-widget"],
+    "component": "./DeejWidget.qml",
+    "icon": "tune",
+    "permissions": []
+}

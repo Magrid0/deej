@@ -118,6 +118,45 @@ def check(title, get, want, timeout=4):
     print(f"{'PASS' if got == want else 'FAIL'}  {title}" + ("" if got == want else f": got {got}, want {want}"), flush=True)
 
 
+class Client:
+    """Talks to deej like its window and widget do."""
+
+    def __init__(self, *topics):
+        self.latest = {}
+        self.results = {}
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(f"{RUNTIME}/deej.sock")
+        threading.Thread(target=self.run, daemon=True).start()
+        self.send(type="watch", topics=topics)
+
+    def run(self):
+        for line in self.socket.makefile():
+            message = json.loads(line)
+            if message["type"] == "result":
+                self.results[message["id"]] = message["error"]
+            else:
+                self.latest[message["type"]] = message
+
+    def send(self, **message):
+        self.socket.sendall((json.dumps(message) + "\n").encode())
+
+    def set(self, **settings):
+        request = len(self.results) + 100
+        self.send(type="set", id=request, settings=settings)
+        for _ in range(20):
+            if request in self.results:
+                return self.results[request]
+            time.sleep(0.1)
+        return "no answer"
+
+    def apps(self):
+        return {app["name"]: (app["target"], round(app["volume"], 2)) for app in self.latest["apps"]["apps"]}
+
+    def target(self, name):
+        apps = self.latest["apps"]["targets"].get(name, [])
+        return [(app["name"], round(app["volume"], 2)) for app in apps]
+
+
 class Board:
     def __init__(self):
         self.line = "512|512|512|512|512"
@@ -225,7 +264,7 @@ noise_reduction: low
 
     game = play("mygame")
     time.sleep(0.8)
-    write_config(config + "\n")
+    write_config(config.replace("noise_reduction: low", "noise_reduction: low\ninvert_sliders: false\nbaud_rate: 19200"))
     time.sleep(1)
     check("deej.current is left alone unless its slider moves", lambda: app("mygame"), [1.0])
     board.send("512|205|717|512|307")
@@ -243,6 +282,40 @@ noise_reduction: low
         ([0.39], [1.0], [0.3]),
     )
     board.send("512|205|717|512|307")
+
+    client = Client("board", "config", "positions", "apps")
+    time.sleep(0.5)
+    check("client sees the board", lambda: (client.latest["board"]["connected"], client.latest["board"]["port"]), (True, board.path))
+    check("client sees live positions", lambda: client.latest["positions"]["raw"], [512, 205, 717, 512, 307])
+    check(
+        "client sees apps",
+        client.apps,
+        {
+            "firefox": ("firefox", 0.2),
+            "mygame": ("mygame", 0.7),
+            "MyGame-Win64-Shipping": ("MyGame-Win64-Shipping.exe", 0.7),
+            "other": ("other.exe", 1.0),
+            "spotify": ("spotify", 0.3),
+            "tauon": ("tauon", 0.3),
+        },
+    )
+    check(
+        "client sees what targets refer to",
+        lambda: [client.target(t) for t in ("master", "discord", "deej.current")],
+        [[("master", 0.5)], [], [("MyGame-Win64-Shipping", 0.7)]],
+    )
+    check("invalid settings are refused", lambda: client.set(slider_colors={"1": "red"}), 'invalid color "red"')
+
+    # give it a different volume first, to see whether renaming a slider touches it
+    window.update(app_id="firefox")
+    board.send("512|205|819|512|307")
+    check("renaming a slider", lambda: client.set(slider_names={"1": "Browser"}, slider_colors={"1": "#ff8800"}), "")
+    check("client sees new names", lambda: client.latest["config"]["sliders"]["1"]["name"], "Browser")
+    check("renaming doesn't touch volumes", lambda: app("firefox"), [0.8])
+    check("assigning apps", lambda: client.set(slider_mapping={"3": ["discord", "other.exe"]}), "")
+    check("assigned app gets its slider's volume", lambda: (app("other.exe"), app("firefox")), ([0.5], [0.2]))
+    client.set(slider_mapping={"3": ["discord"]})
+    time.sleep(0.5)
 
     board.send("307|205|717")
     check("board with fewer sliders than the config", lambda: sink("A"), 0.3)

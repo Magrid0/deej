@@ -35,6 +35,9 @@ On first start, `/usr/bin/deej` creates:
 ~/.config/deej/config.yaml
 ```
 
+The easiest way to change settings is the `deej` app (`deej-gui`), which needs
+`gtk4`, `libadwaita` and `python-gobject`.
+
 The default config is installed at `/usr/share/deej/config.yaml`. Edit the file
 in your home directory; it will not be overwritten on upgrades.
 
@@ -44,6 +47,8 @@ The package installs:
 - `/usr/lib/deej/deej` - the actual binary
 - `/usr/lib/systemd/user/deej.service` - systemd user service
 - `/usr/share/deej/config.yaml` - default config template
+- `/usr/bin/deej-gui`, `/usr/lib/deej/gui` - settings window
+- `/etc/xdg/quickshell/dms-plugins/deej` - DankMaterialShell widget
 
 ## Useful commands
 

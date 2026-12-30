@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+func listSerialPorts() []serialPortInfo {
+	return []serialPortInfo{}
+}
+
 func resolveSerialPort(configured, wantVID, wantPID string) (string, error) {
 	configured = strings.TrimSpace(configured)
 	if configured == "" || strings.EqualFold(configured, autoCOMPort) {

@@ -35,6 +35,15 @@ type sessionAliasProvider interface {
 	Aliases() []string
 }
 
+// sessionDescriber is implemented by sessions that belong to an app, for
+// showing them to the user
+type sessionDescriber interface {
+
+	// Describe returns a readable name, and the target that best refers to this
+	// app in the config
+	Describe() (name string, target string)
+}
+
 const (
 
 	// ideally these would share a common ground in baseSession
