@@ -17,10 +17,11 @@ from .targets import BRIGHTNESS, SPECIAL_TARGETS, normalize, slider_label, targe
 
 APP_ID = "io.github.magrid0.deej"
 
+# the names have to be short, or else they get cut off
 NOISE_LEVELS = [
-    ("low", "Low: every small movement counts"),
-    ("default", "Normal"),
-    ("high", "High: for knobs that jump around"),
+    ("low", "Low", "Every small movement counts"),
+    ("default", "Normal", "Right for most knobs"),
+    ("high", "High", "For knobs that jump around"),
 ]
 
 
@@ -203,7 +204,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.invert.connect("notify::active", self._on_invert)
         knobs.add(self.invert)
 
-        self.noise = Adw.ComboRow(title="Noise reduction", model=Gtk.StringList.new([name for _, name in NOISE_LEVELS]))
+        self.noise = Adw.ComboRow(title="Noise reduction", model=Gtk.StringList.new([name for _, name, _ in NOISE_LEVELS]))
         self.noise.connect("notify::selected", self._on_noise)
         knobs.add(self.noise)
 
@@ -240,7 +241,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._updating = True
         self.invert.set_active(config["invert_sliders"])
         self.dimming.set_active(config.get("dim_other_monitors", False))
-        self.noise.set_selected([level for level, _ in NOISE_LEVELS].index(config["noise_reduction"]))
+        noise_level = [level for level, _, _ in NOISE_LEVELS].index(config["noise_reduction"])
+        self.noise.set_selected(noise_level)
+        self.noise.set_subtitle(NOISE_LEVELS[noise_level][2])
 
         ports = [("auto", "Automatic")] + [(port["path"], port["name"]) for port in board["ports"]]
         if config["com_port"] not in [path for path, _ in ports]:
