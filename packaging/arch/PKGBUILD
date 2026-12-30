@@ -1,6 +1,6 @@
 # Maintainer: Magrid0
 pkgname=deej-git
-pkgver=0.9.10.r62.g0aac231
+pkgver=0.9.10.r65.g3bf49cf
 pkgrel=1
 pkgdesc="Open-source hardware volume mixer (Linux fork with auto serial detection and niri support)"
 arch=('x86_64' 'aarch64')
