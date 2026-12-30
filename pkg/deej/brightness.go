@@ -22,15 +22,8 @@ type brightnessControl struct {
 	wake   chan struct{}
 	stop   chan struct{}
 
-	// called when the monitors or their brightness might have changed, without holding the lock
-	onChange func()
-
 	lock     sync.Mutex
 	monitors []monitor
-	others   []otherMonitor
-
-	// whether the brightness has to be known even if nobody asks for it
-	keepKnown bool
 
 	// what's left to do
 	refresh  bool
@@ -53,12 +46,6 @@ type monitor struct {
 	brightness float32 // 0 to 1
 }
 
-// otherMonitor is one whose brightness can't be controlled
-type otherMonitor struct {
-	Name      string `json:"name"`
-	Connector string `json:"connector"` // e.g. HDMI-A-1, which is what the desktop calls it
-}
-
 const (
 	ddcutilTimeout = 5 * time.Second
 
@@ -72,21 +59,16 @@ const (
 
 var (
 	ddcBusPattern        = regexp.MustCompile(`^\s+I2C bus:\s+/dev/i2c-(\d+)`)
-	ddcConnectorPattern  = regexp.MustCompile(`^\s+DRM connector:\s+card\d+-(\S+)`)
 	ddcMonitorPattern    = regexp.MustCompile(`^\s+Monitor:\s+(.*)$`)
 	ddcBrightnessPattern = regexp.MustCompile(`(?m)^VCP 10 C (\d+) (\d+)`)
 )
 
-// these are controlled in a different way than external monitors
-var builtInConnectorPattern = regexp.MustCompile(`^(eDP|LVDS|DSI)-`)
-
 func newBrightnessControl(logger *zap.SugaredLogger) *brightnessControl {
 	return &brightnessControl{
-		logger:   logger.Named("brightness"),
-		run:      runDDCUtil,
-		wake:     make(chan struct{}, 1),
-		stop:     make(chan struct{}),
-		onChange: func() {},
+		logger: logger.Named("brightness"),
+		run:    runDDCUtil,
+		wake:   make(chan struct{}, 1),
+		stop:   make(chan struct{}),
 	}
 }
 
@@ -144,32 +126,6 @@ func (b *brightnessControl) describe() []appInfo {
 	return monitors
 }
 
-// setKeepKnown makes sure that the brightness is known before the slider moves for
-// the first time
-func (b *brightnessControl) setKeepKnown(keepKnown bool) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	b.keepKnown = keepKnown
-	if keepKnown && time.Since(b.lastRead) > brightnessMaxAge {
-		b.refresh = true
-		b.notify()
-	}
-}
-
-// getOthers returns the monitors that can't be controlled, and the brightness of
-// those that can. If that isn't known, there are none
-func (b *brightnessControl) getOthers() ([]otherMonitor, float32) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-
-	if len(b.monitors) == 0 {
-		return nil, 0
-	}
-
-	return b.others, b.monitors[0].brightness
-}
-
 func (b *brightnessControl) notify() {
 	select {
 	case b.wake <- struct{}{}:
@@ -179,21 +135,11 @@ func (b *brightnessControl) notify() {
 
 func (b *brightnessControl) work() {
 	for {
-		var retry <-chan time.Time
-
-		b.lock.Lock()
-		if b.keepKnown && len(b.monitors) == 0 {
-			retry = time.After(missingMonitorDetectInterval)
-		}
-		b.lock.Unlock()
-
 		select {
 		case <-b.stop:
 			return
 		case <-b.wake:
 			b.update()
-		case <-retry:
-			b.setKeepKnown(true)
 		}
 	}
 }
@@ -208,7 +154,6 @@ func (b *brightnessControl) update() {
 
 	if needsRead {
 		b.read()
-		b.onChange()
 	}
 
 	// after reading, since the slider can move on while that's happening
@@ -235,7 +180,6 @@ func (b *brightnessControl) update() {
 				b.lastRead = time.Time{}
 				b.lastDetect = time.Time{}
 				b.lock.Unlock()
-				b.onChange()
 				return
 			}
 		}
@@ -244,7 +188,6 @@ func (b *brightnessControl) update() {
 		b.monitors[i].brightness = brightness
 		b.lastRead = time.Now()
 		b.lock.Unlock()
-		b.onChange()
 	}
 }
 
@@ -270,11 +213,7 @@ func (b *brightnessControl) read() {
 			return
 		}
 
-		detected, others := parseMonitors(output)
-		b.lock.Lock()
-		b.others = others
-		b.lock.Unlock()
-
+		detected := parseMonitors(output)
 		for i := range detected {
 			for _, known := range monitors {
 				if known.bus == detected[i].bus && known.name == detected[i].name {
@@ -337,47 +276,31 @@ func (b *brightnessControl) report(problem string) {
 	b.problem = problem
 }
 
-// parseMonitors reads the output of "ddcutil detect". It lists external monitors
-// that can't be controlled as "Invalid display"
-func parseMonitors(output string) ([]monitor, []otherMonitor) {
-	monitors, others := []monitor{}, []otherMonitor{}
-
-	// what's known about the monitor that the current line belongs to
-	var kind, bus, connector, name string
-	finish := func() {
-		if name == "" {
-			name = "Monitor"
-		}
-
-		switch {
-		case kind == "Display" && bus != "":
-			monitors = append(monitors, monitor{name: name, bus: bus})
-		case kind == "Invalid" && connector != "" && !builtInConnectorPattern.MatchString(connector):
-			others = append(others, otherMonitor{Name: name, Connector: connector})
-		}
-		kind, bus, connector, name = "", "", "", ""
-	}
+func parseMonitors(output string) []monitor {
+	monitors := []monitor{}
+	valid := false
 
 	for _, line := range strings.Split(output, "\n") {
+
+		// this also lists monitors that can't be controlled, as "Invalid display"
 		if line != "" && line[0] != ' ' {
-			finish()
-			kind = strings.Fields(line)[0]
+			valid = strings.HasPrefix(line, "Display ")
+			continue
+		}
+		if !valid {
 			continue
 		}
 
 		if match := ddcBusPattern.FindStringSubmatch(line); match != nil {
-			bus = match[1]
-		} else if match := ddcConnectorPattern.FindStringSubmatch(line); match != nil {
-			connector = match[1]
-		} else if match := ddcMonitorPattern.FindStringSubmatch(line); match != nil {
+			monitors = append(monitors, monitor{name: "Monitor", bus: match[1]})
+		} else if match := ddcMonitorPattern.FindStringSubmatch(line); match != nil && len(monitors) > 0 {
 
 			// manufacturer:model:serial number
-			if parts := strings.Split(match[1], ":"); len(parts) > 1 {
-				name = parts[1]
+			if parts := strings.Split(match[1], ":"); len(parts) > 1 && parts[1] != "" {
+				monitors[len(monitors)-1].name = parts[1]
 			}
 		}
 	}
-	finish()
 
-	return monitors, others
+	return monitors
 }

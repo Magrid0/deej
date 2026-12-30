@@ -29,8 +29,6 @@ type configSettings struct {
 	InvertSliders  *bool   `json:"invert_sliders"`
 	NoiseReduction *string `json:"noise_reduction"`
 	COMPort        *string `json:"com_port"`
-
-	DimOtherMonitors *bool `json:"dim_other_monitors"`
 }
 
 const (
@@ -259,10 +257,6 @@ func updateConfig(content []byte, settings configSettings) ([]byte, error) {
 		value := strconv.FormatBool(*settings.InvertSliders)
 		setMappingValue(root, configKeyInvertSliders, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: value})
 	}
-	if settings.DimOtherMonitors != nil {
-		value := strconv.FormatBool(*settings.DimOtherMonitors)
-		setMappingValue(root, configKeyDimOtherMonitors, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: value})
-	}
 	if settings.NoiseReduction != nil {
 		setMappingValue(root, configKeyNoiseReductionLevel, stringNode(*settings.NoiseReduction))
 	}
@@ -453,8 +447,6 @@ func (cc *CanonicalConfig) describe() configMessage {
 		InvertSliders:  cc.InvertSliders,
 		NoiseReduction: cc.NoiseReductionLevel,
 		COMPort:        cc.ConnectionInfo.COMPort,
-
-		DimOtherMonitors: cc.DimOtherMonitors,
 	}
 
 	if message.NoiseReduction != "low" && message.NoiseReduction != "high" {

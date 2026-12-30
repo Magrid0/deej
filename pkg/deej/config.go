@@ -42,9 +42,6 @@ type CanonicalConfig struct {
 	// depending on how it was put on the potentiometer
 	SliderAlignment map[int]int
 
-	// whether monitors that can't be controlled should get darker along with those that can (beta)
-	DimOtherMonitors bool
-
 	// called whenever the config has been (re)loaded
 	onLoad func()
 
@@ -95,7 +92,6 @@ const (
 	configKeySliderNames         = "slider_names"
 	configKeySliderColors        = "slider_colors"
 	configKeySliderAlignment     = "slider_alignment"
-	configKeyDimOtherMonitors    = "dim_other_monitors"
 
 	defaultBaudRate = 9600
 )
@@ -362,13 +358,6 @@ func (cc *CanonicalConfig) sliderBehavior() (invertSliders bool, noiseReductionL
 	return cc.InvertSliders, cc.NoiseReductionLevel
 }
 
-func (cc *CanonicalConfig) dimOtherMonitors() bool {
-	cc.lock.RLock()
-	defer cc.lock.RUnlock()
-
-	return cc.DimOtherMonitors
-}
-
 func (cc *CanonicalConfig) populateFromVipers() error {
 	cc.lock.Lock()
 	defer cc.lock.Unlock()
@@ -405,8 +394,6 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
-
-	cc.DimOtherMonitors = cc.userConfig.GetBool(configKeyDimOtherMonitors)
 
 	cc.SliderNames = cc.sliderStrings(configKeySliderNames)
 	cc.SliderColors = cc.sliderStrings(configKeySliderColors)
